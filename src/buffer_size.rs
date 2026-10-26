@@ -1,4 +1,4 @@
-use std::{fmt::Display, sync::Arc};
+use std::{fmt::Display, sync::{Arc, atomic::Ordering}};
 
 use crossbeam::atomic::AtomicCell;
 use nih_plug::prelude::*;
@@ -45,4 +45,21 @@ pub(crate) struct BufferSize {
 
     #[persist = "notes"]
     pub notes: Arc<AtomicCell<Note>>,
+}
+
+impl BufferSize {
+    fn get_buffer_size(&self, sample_rate: f32, bpm: f32, time_sig_denom: u32) -> usize {
+        let unit_arc = self.unit.clone();
+        match unit_arc.load() {
+            BufferSizeUnit::Seconds => {
+                let seconds_arc = self.seconds.clone();
+                (sample_rate * seconds_arc.load(Ordering::Acquire)).round() as usize
+            },
+            BufferSizeUnit::Notes => {
+                let notes_arc = self.notes.clone();
+                let notes = notes_arc.load();
+                (sample_rate * (60.0 / bpm) * ((notes.0 as f32) / (notes.1 as f32)) * (time_sig_denom as f32)).round() as usize
+            },
+        }
+    }
 }

@@ -1,22 +1,55 @@
-use std::{fmt::Display, ops::RangeInclusive, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}};
+use std::{
+    fmt::Display,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
-use crossbeam::atomic::AtomicCell;
+use crossbeam::{atomic::AtomicCell, channel::Sender};
 use nih_plug::prelude::*;
-use nih_plug_egui::{EguiState, egui::{self, *}, resizable_window::ResizableWindow};
+use nih_plug_egui::{
+    EguiState,
+    egui::{self, *},
+    resizable_window::ResizableWindow,
+};
 use serde::{Deserialize, Serialize};
-use triple_buffer;
 
-use crate::{RollingSamplerCloneParams, buffer_size::{Note, BufferSizeUnit}};
+use crate::{
+    RollingSamplerCloneParams,
+    buffer_size::{BufferSizeUnit, Note},
+    constants::{ACCENT_COLOR, NOTE_VALUES, SECONDS_RANGE},
+    message::PluginMessage,
+    waveform_ring,
+};
+
+#[derive(Clone, Copy)]
+pub(crate) struct SelectionRange {
+    start: u32,
+    end: u32,
+}
+
+impl SelectionRange {
+    fn new(start: u32, end: u32) -> Self {
+        Self {
+            start: start.min(end),
+            end: end.max(start),
+        }
+    }
+}
 
 pub(crate) struct EditorState {
-    pub waveform_buffer_output: Arc<Mutex<triple_buffer::Output<Vec<f32>>>>
+    pub(crate) selection_range: AtomicCell<Option<SelectionRange>>,
+    pub(crate) waveform_reader: waveform_ring::Reader,
+    pub(crate) message_sender: Sender<PluginMessage>,
 }
 
 pub(crate) struct Theme {
     bg_color: Color32,
     fg_color_primary: Color32,
     fg_color_secondary: Color32,
-    text_color: Color32
+    text_color: Color32,
+    selection_color: Color32,
 }
 
 #[derive(Enum, Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -25,14 +58,14 @@ pub(crate) enum ThemeType {
     #[serde(rename = "dark")]
     Dark,
     #[serde(rename = "light")]
-    Light
+    Light,
 }
 
 impl Display for ThemeType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ThemeType::Dark => write!(f, "Dark"),
-            ThemeType::Light => write!(f, "Light")
+            ThemeType::Light => write!(f, "Light"),
         }
     }
 }
@@ -45,12 +78,14 @@ impl ThemeType {
                 fg_color_primary: Color32::from_rgb(240, 240, 240),
                 fg_color_secondary: Color32::from_rgb(209, 209, 209),
                 text_color: Color32::from_rgb(46, 46, 46),
+                selection_color: Color32::from_rgba_premultiplied(255, 255, 255, 64),
             },
             ThemeType::Dark => Theme {
                 bg_color: Color32::from_rgb(15, 15, 15),
                 fg_color_primary: Color32::from_rgb(31, 31, 31),
                 fg_color_secondary: Color32::from_rgb(46, 46, 46),
                 text_color: Color32::from_rgb(209, 209, 209),
+                selection_color: Color32::from_rgba_premultiplied(255, 255, 255, 64),
             },
         }
     }
@@ -58,30 +93,24 @@ impl ThemeType {
     pub const fn egui_theme(self) -> egui::Theme {
         match self {
             ThemeType::Light => egui::Theme::Light,
-            ThemeType::Dark => egui::Theme::Dark
+            ThemeType::Dark => egui::Theme::Dark,
         }
     }
 }
-
-const ACCENT_COLOR: Color32 = Color32::from_rgb(0, 157, 255);
-const SECONDS_RANGE: RangeInclusive<f32> = 0.0..=60.0;
-const NOTE_VALUES: [Note; 6] = [
-    Note(1, 4),
-    Note(1, 2),
-    Note(1, 1),
-    Note(2, 1),
-    Note(4, 1),
-    Note(8, 1),
-];
 
 pub(crate) fn build_ui(ctx: &Context) {
     // add custom font(s)
     let mut fonts = FontDefinitions::default();
 
-    fonts.font_data.insert("lato".to_owned(),
-    Arc::new(FontData::from_static(include_bytes!("assets/fonts/Lato-Regular.ttf"))));
+    fonts.font_data.insert(
+        "lato".to_owned(),
+        Arc::new(FontData::from_static(include_bytes!(
+            "assets/fonts/Lato-Regular.ttf"
+        ))),
+    );
 
-    fonts.families
+    fonts
+        .families
         .entry(FontFamily::Proportional)
         .or_default()
         .insert(0, "lato".to_owned());
@@ -89,41 +118,44 @@ pub(crate) fn build_ui(ctx: &Context) {
     ctx.set_fonts(fonts);
 }
 
-pub(crate) fn update_ui(ctx: &Context, setter: &ParamSetter, state: &EditorState, egui_state: &EguiState, params: &RollingSamplerCloneParams) {
+pub(crate) fn update_ui(
+    ctx: &Context,
+    state: &EditorState,
+    egui_state: &EguiState,
+    params: &RollingSamplerCloneParams,
+) {
     ResizableWindow::new("res-wind")
         .min_size(Vec2::new(600.0, 120.0))
         .show(ctx, egui_state, |ui| {
             let theme_type = params.theme_type.clone().load();
-            let factory = UiFactory { 
-                theme: theme_type.theme()
+            let factory = UiFactory {
+                theme: theme_type.theme(),
             };
 
             // We may need to change visuals later instead if we want to change the accent color
             ctx.set_theme(theme_type.egui_theme());
 
-            Frame::new()
-                .fill(factory.theme.bg_color)
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.set_height(ui.available_height());
+            Frame::new().fill(factory.theme.bg_color).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.set_height(ui.available_height());
 
-                    ui.vertical(|ui| {
-                        // We don't want an extra gap between the train and the platform
-                        ui.spacing_mut().item_spacing.y = 0.0;
+                ui.vertical(|ui| {
+                    // We don't want an extra gap between the train and the platform
+                    ui.spacing_mut().item_spacing.y = 0.0;
 
-                        factory.top_bar(ui, params, setter);
-                        factory.waveform_view(ui, state);
-                    });
+                    factory.top_bar(ui, params);
+                    factory.waveform_view(ui, state);
                 });
+            });
         });
 }
 
 struct UiFactory {
-    theme: Theme
+    theme: Theme,
 }
 
 impl UiFactory {
-    fn top_bar(&self, ui: &mut Ui, params: &RollingSamplerCloneParams, setter: &ParamSetter) {
+    fn top_bar(&self, ui: &mut Ui, params: &RollingSamplerCloneParams) {
         Frame::new()
             .fill(self.theme.fg_color_primary)
             .inner_margin(Margin::symmetric(8, 4))
@@ -133,9 +165,9 @@ impl UiFactory {
 
                 ui.horizontal(|ui| {
                     ui.label(self.text("Rolling Sampler Clone").strong());
-            
+
                     ui.separator();
-            
+
                     self.buffer_size_picker(ui, params);
 
                     ui.add(Button::new("Clear Buffer"));
@@ -148,7 +180,7 @@ impl UiFactory {
 
                     ui.menu_button("⚙", |ui| {
                         self.theme_picker(ui, params.theme_type.clone());
-                        self.checkbox(ui, "Reset on Play", params.clear_on_play.clone()); 
+                        self.checkbox(ui, "Reset on Play", params.clear_on_play.clone());
                         self.checkbox(ui, "Trim Silence", params.trim_silence.clone());
                     });
                 });
@@ -165,19 +197,19 @@ impl UiFactory {
                 BufferSizeUnit::Seconds => self.seconds_picker(ui, buffer_size.seconds.clone()),
                 BufferSizeUnit::Notes => self.notes_picker(ui, buffer_size.notes.clone()),
             }
-            
+
             self.buffer_size_unit_picker(ui, buffer_size.unit.clone());
         });
     }
 
     fn notes_picker(&self, ui: &mut Ui, cell: Arc<AtomicCell<Note>>) {
         let mut notes = cell.load();
-        
+
         ComboBox::from_id_salt("notes")
             .selected_text(self.text(notes.to_string().as_str()))
             .show_ui(ui, |ui| {
                 for value in NOTE_VALUES.iter() {
-                   ui.selectable_value(&mut notes, *value, self.text(value.to_string().as_str()));
+                    ui.selectable_value(&mut notes, *value, self.text(value.to_string().as_str()));
                 }
             });
 
@@ -186,10 +218,12 @@ impl UiFactory {
 
     fn seconds_picker(&self, ui: &mut Ui, cell: Arc<AtomicF32>) {
         let mut seconds = cell.load(Ordering::Acquire);
-        ui.add(DragValue::new(&mut seconds)
-            .range(SECONDS_RANGE)
-            .fixed_decimals(1)
-            .speed(0.01));
+        ui.add(
+            DragValue::new(&mut seconds)
+                .range(SECONDS_RANGE)
+                .fixed_decimals(1)
+                .speed(0.01),
+        );
         cell.store(seconds, Ordering::Release);
     }
 
@@ -199,12 +233,18 @@ impl UiFactory {
         ComboBox::from_id_salt("buffer-size-unit")
             .selected_text(self.text(selected.to_string().as_str()))
             .show_ui(ui, |ui| {
-                ui.selectable_value(&mut selected, BufferSizeUnit::Seconds,
-                    self.text(BufferSizeUnit::Seconds.to_string().as_str()));
-                ui.selectable_value(&mut selected, BufferSizeUnit::Notes,
-                    self.text(BufferSizeUnit::Notes.to_string().as_str()));
+                ui.selectable_value(
+                    &mut selected,
+                    BufferSizeUnit::Seconds,
+                    self.text(BufferSizeUnit::Seconds.to_string().as_str()),
+                );
+                ui.selectable_value(
+                    &mut selected,
+                    BufferSizeUnit::Notes,
+                    self.text(BufferSizeUnit::Notes.to_string().as_str()),
+                );
             });
-        
+
         cell.store(selected);
     }
 
@@ -218,12 +258,18 @@ impl UiFactory {
             ComboBox::from_id_salt("theme")
                 .selected_text(self.text(selected.to_string().as_str()))
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut selected, ThemeType::Dark,
-                        self.text(ThemeType::Dark.to_string().as_str()));
-                    ui.selectable_value(&mut selected, ThemeType::Light,
-                        self.text(ThemeType::Light.to_string().as_str()));
+                    ui.selectable_value(
+                        &mut selected,
+                        ThemeType::Dark,
+                        self.text(ThemeType::Dark.to_string().as_str()),
+                    );
+                    ui.selectable_value(
+                        &mut selected,
+                        ThemeType::Light,
+                        self.text(ThemeType::Light.to_string().as_str()),
+                    );
                 });
-            
+
             cell.store(selected);
         });
     }
@@ -237,7 +283,7 @@ impl UiFactory {
             cell.store(selected, Ordering::Release);
         });
     }
-    
+
     fn waveform_view(&self, ui: &mut Ui, state: &EditorState) {
         Frame::new()
             .fill(self.theme.fg_color_primary)
@@ -247,31 +293,83 @@ impl UiFactory {
                 ui.set_width(ui.available_width());
                 ui.set_height(ui.available_height());
 
-                let (response, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
-                let start_pos = Vec2::new(response.rect.min.x, (response.rect.min.y + response.rect.max.y) / 2.0);
+                let (response, painter) =
+                    ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
 
-                let width = response.rect.max.x - response.rect.min.x;
-                let max_amplitude = (response.rect.max.y - response.rect.min.y) / 2.0 - 8.0;
+                let rect_pos = response.rect.min;
+                let rect_size = response.rect.size();
 
-                let mut buffer = state.waveform_buffer_output.lock().unwrap();
-                self.draw_waveform(&response, &painter, start_pos, Vec2::new(width, max_amplitude), buffer.read(), Stroke::new(1.0, ACCENT_COLOR));
+                let start_pos = Vec2::new(rect_pos.x, rect_pos.y + rect_size.y / 2.0);
+                let max_amplitude = rect_size.y / 2.0 - 8.0;
+
+                let waveform_size = state.waveform_reader.capacity();
+                let mut buffer = vec![0.0f32; waveform_size];
+                state.waveform_reader.snapshot(&mut buffer);
+                let cursor_pos = state.waveform_reader.cursor_pos();
+
+                self.draw_waveform(
+                    &painter,
+                    start_pos,
+                    Vec2::new(rect_size.x, max_amplitude),
+                    &buffer,
+                    Stroke::new(1.0f32, ACCENT_COLOR),
+                );
+
+                self.draw_cursor(
+                    &painter,
+                    response.rect,
+                    (cursor_pos as f32) / (waveform_size as f32),
+                    Stroke::new(1.0f32, self.theme.text_color),
+                );
+
+                if let Some(selection_range) = state.selection_range.load() {
+                    self.draw_selection(
+                        &painter,
+                        response.rect,
+                        selection_range,
+                        waveform_size,
+                        self.theme.text_color,
+                    );
+                }
+
+                let Some(pointer_pos) = ui.ctx().pointer_latest_pos() else {
+                    return;
+                };
+
+                let t = (pointer_pos.x - rect_pos.x) / rect_size.x;
+                let sample_at_cursor = (t * (waveform_size as f32)).round() as u32;
+
+                if response.drag_started() {
+                    // state.selection_range.store(Some(SelectionRange::new(sam, end)));
+                } else if response.drag_stopped() {
+                    // let current_selected_range = state.selection_range.load();
+                    // state.selection_range.store();
+                }
             });
     }
 
     /// Draws a waveform from a collection of samples
     /// Start pos refers to the left-hand position of the equilibrium line
     /// Size refers to (width, amplitude)
-    fn draw_waveform(&self, response: &Response, painter: &Painter, start_pos: Vec2, size: Vec2, samples: &Vec<f32>, stroke: Stroke) {
+    fn draw_waveform(
+        &self,
+        painter: &Painter,
+        start_pos: Vec2,
+        size: Vec2,
+        samples: &[f32],
+        stroke: Stroke,
+    ) {
         // First and last elements are equal to the equilibrium position at their respective x coordinates
         let mut vertices: Vec<Pos2> = Vec::new();
         // Start pos
-        vertices.push(start_pos.to_pos2()); 
+        vertices.push(start_pos.to_pos2());
 
         // Sample positions
         for (i, sample) in samples.iter().enumerate() {
             let t = (i as f32) / ((samples.len() - 1) as f32);
             let x = emath::lerp(start_pos.x..=(start_pos.x + size.x), t);
-            vertices.push(Vec2::new(x, start_pos.y).to_pos2());
+            let y = sample.min(1.0) * size.y;
+            vertices.push(Vec2::new(x, start_pos.y + y).to_pos2());
         }
 
         // End pos
@@ -280,9 +378,31 @@ impl UiFactory {
         painter.line(vertices, stroke);
     }
 
+    fn draw_cursor(&self, painter: &Painter, rect: Rect, progress: f32, stroke: Stroke) {
+        let start_pos = rect.min + Vec2::new(rect.width() * progress, 0.0);
+        let end_pos = start_pos + Vec2::new(0.0, rect.height());
+        painter.line_segment([start_pos, end_pos], stroke);
+    }
+
+    fn draw_selection(
+        &self,
+        painter: &Painter,
+        rect: Rect,
+        range: SelectionRange,
+        buffer_size: usize,
+        color: Color32,
+    ) {
+        let t0 = (range.start as f32) / (buffer_size as f32);
+        let t1 = (range.end as f32) / (buffer_size as f32);
+
+        let selection_rect = Rect::from_min_max(
+            rect.min + Vec2::new(rect.width() * t0, 0.0),
+            rect.min + Vec2::new(rect.width() * t1, rect.height()),
+        );
+        painter.rect_filled(selection_rect, CornerRadius::ZERO, color);
+    }
+
     fn text(&self, text: &str) -> RichText {
-        RichText::new(text)
-            .size(12.0)
-            .color(self.theme.text_color)
+        RichText::new(text).size(12.0).color(self.theme.text_color)
     }
 }

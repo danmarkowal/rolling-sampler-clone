@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 pub(crate) fn default_clip_dir() -> PathBuf {
-    let documents_dir = dirs_next::document_dir()
+    let documents_dir = dirs_next::config_dir()
         .or_else(dirs_next::home_dir)
         .expect("Unable to determine user directory");
 
