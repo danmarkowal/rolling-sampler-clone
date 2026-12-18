@@ -1,35 +1,31 @@
-use std::sync::{Arc, atomic::AtomicBool};
-
-use circular_buffer::HeapCircularBuffer;
-
-use crossbeam::{
-    atomic::AtomicCell,
-    channel::{self, Receiver, bounded},
-};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use nih_plug::prelude::*;
-use nih_plug_egui::{EguiState, create_egui_editor};
+use nih_plug_egui::EguiState;
 
-use crate::{constants::WAVEFORM_SAMPLES, waveform_ring::waveform_ring};
+use crate::recorder::{Recorder, RecorderWriter};
+use crate::shared::SharedState;
 
 mod buffer_size;
+mod clip;
 mod constants;
 mod editor;
 mod files;
-mod message;
-mod waveform_ring;
+mod platform;
+mod preferences;
+mod recorder;
+mod shared;
+mod timeline;
+mod waveform;
 
 pub struct RollingSamplerClone {
     params: Arc<RollingSamplerCloneParams>,
+    shared: Arc<SharedState>,
 
-    /// This is where we actually store the audio samples
-    recording_buffers: Vec<HeapCircularBuffer<f32>>,
-    waveform_writer: waveform_ring::Writer,
-    remaining_waveform_samples: Box<[f32]>,
-    remaining_len: usize,
-
-    message_receiver: Receiver<message::PluginMessage>,
-    editor_state: Arc<editor::EditorState>,
+    /// The audio thread's side of the recording. Created in `initialize()`.
+    writer: Option<RecorderWriter>,
+    was_playing: bool,
 }
 
 #[derive(Params)]
@@ -41,61 +37,46 @@ pub struct RollingSamplerCloneParams {
     #[nested(group = "buffer-size")]
     buffer_size: Arc<buffer_size::BufferSize>,
 
-    #[persist = "gui-theme"]
-    theme_type: Arc<AtomicCell<editor::ThemeType>>,
-
     /// Clears the buffer when the transport starts playing
     #[persist = "clear-on-play"]
     clear_on_play: Arc<AtomicBool>,
 
-    /// Removes silence at the beginning and end of an audio clip before it is saved
-    /// This excludes the first and last samples in the clip if they are equal to zero
-    /// Audio clips that consist of only silence won't be saved regardless
+    /// Removes silence at the beginning and end of a clip before it is dragged or copied.
+    /// Clips that consist of only silence aren't exported at all.
     #[persist = "trim-silence"]
     trim_silence: Arc<AtomicBool>,
-    // / Directory where saved clips are stored
-    // #[persist = "clip_path"]
-    // clip_path: Arc<Mutex<PathBuf>>
+
+    /// In beats mode, selections snap to the grid.
+    #[persist = "snap-to-grid"]
+    snap_to_grid: Arc<AtomicBool>,
+
+    /// How much the drawn waveform is smoothed, in percent (see [`waveform::envelope_reach`]).
+    #[persist = "waveform-smoothing"]
+    smoothing: Arc<AtomicU8>,
+    // The theme, hints, the folded top bar and the clips folder are the user's, not the
+    // project's: see [`preferences`].
 }
 
 impl Default for RollingSamplerCloneParams {
     fn default() -> Self {
         Self {
-            egui_state: EguiState::from_size(600, 150),
-            buffer_size: Arc::new(buffer_size::BufferSize {
-                unit: Arc::new(AtomicCell::new(buffer_size::BufferSizeUnit::Seconds)),
-                seconds: Arc::new(AtomicF32::new(10.0)),
-                notes: Arc::new(AtomicCell::new(buffer_size::Note(1, 4))),
-            }),
-            theme_type: Arc::new(AtomicCell::new(editor::ThemeType::Dark)),
+            egui_state: EguiState::from_size(editor::DEFAULT_SIZE.0, editor::DEFAULT_SIZE.1),
+            buffer_size: Arc::new(buffer_size::BufferSize::default()),
             clear_on_play: Arc::new(AtomicBool::new(false)),
             trim_silence: Arc::new(AtomicBool::new(true)),
-            // clip_path: Arc::new(Mutex::new(dir::default_clip_dir()))
+            snap_to_grid: Arc::new(AtomicBool::new(true)),
+            smoothing: Arc::new(AtomicU8::new(waveform::DEFAULT_SMOOTHING)),
         }
     }
 }
 
-// I presume that this is how we set the state of the plugin when it is first loaded
 impl Default for RollingSamplerClone {
     fn default() -> Self {
-        let (message_sender, message_receiver) = bounded(1);
-        let (waveform_writer, waveform_reader) = waveform_ring(WAVEFORM_SAMPLES as usize);
-
         Self {
             params: Arc::new(RollingSamplerCloneParams::default()),
-
-            // Buffer size cannot be zero
-            recording_buffers: Vec::new(),
-            waveform_writer,
-            remaining_waveform_samples: vec![0.0; 1].into_boxed_slice(),
-            remaining_len: 0,
-
-            message_receiver,
-            editor_state: Arc::new(editor::EditorState {
-                selection_range: AtomicCell::new(None),
-                waveform_reader,
-                message_sender,
-            }),
+            shared: Arc::new(SharedState::default()),
+            writer: None,
+            was_playing: false,
         }
     }
 }
@@ -128,7 +109,7 @@ impl Plugin for RollingSamplerClone {
     type SysExMessage = ();
     type BackgroundTask = ();
 
-    fn params(&self) -> std::sync::Arc<dyn Params> {
+    fn params(&self) -> Arc<dyn Params> {
         self.params.clone()
     }
 
@@ -136,30 +117,26 @@ impl Plugin for RollingSamplerClone {
         &mut self,
         audio_io_layout: &AudioIOLayout,
         buffer_config: &BufferConfig,
-        context: &mut impl InitContext<Self>,
+        _context: &mut impl InitContext<Self>,
     ) -> bool {
-        let sample_rate = buffer_config.sample_rate.round() as u32;
-        let max_recording_buffer_size = sample_rate * constants::SECONDS_RANGE.end().round() as u32;
-        let channel_count = audio_io_layout
-            .main_output_channels
-            .unwrap_or(NonZeroU32::new(1).unwrap());
+        let sample_rate = buffer_config.sample_rate;
+        let channels = audio_io_layout
+            .main_input_channels
+            .map_or(1, NonZeroU32::get) as usize;
 
-        // Channel count may have changed so we need to resize the recording buffers accordingly
-        self.recording_buffers.resize(
-            channel_count.get() as usize,
-            HeapCircularBuffer::<f32>::with_capacity(max_recording_buffer_size as usize),
-        );
-
-        for buffer in self.recording_buffers.iter_mut() {
-            // Buffer size may have changed so we need to resize the recording buffers accordingly
-            buffer.resize(max_recording_buffer_size as usize);
+        // Hosts re-initialize for all sorts of reasons (bypassing, changing the block size, ...).
+        // Keep the recording unless it can't hold the new format.
+        let reusable = self.writer.as_ref().is_some_and(|writer| {
+            let recorder = writer.recorder();
+            recorder.sample_rate() == sample_rate && recorder.num_channels() == channels
+        });
+        if !reusable {
+            // Allocates up to a couple of minutes of audio, which is fine here: `initialize()` is
+            // never called on the audio thread.
+            let recorder = Arc::new(Recorder::for_sample_rate(sample_rate, channels));
+            self.writer = Some(RecorderWriter::new(recorder.clone()));
+            self.shared.publish_recorder(recorder);
         }
-
-        let chunk_size = ((buffer_config.sample_rate / constants::WAVEFORM_SAMPLES as f32).round()
-            as usize)
-            .max(1);
-        self.remaining_waveform_samples = vec![0.0; chunk_size].into_boxed_slice();
-        self.remaining_len = 0;
 
         true
     }
@@ -170,60 +147,31 @@ impl Plugin for RollingSamplerClone {
         _aux: &mut AuxiliaryBuffers,
         context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
-        // Append samples to recording buffer
-        for channel_samples in buffer.iter_samples() {
-            for (i, sample) in channel_samples.into_iter().enumerate() {
-                self.recording_buffers[i].push_back(sample.to_f32());
-            }
+        let transport = context.transport();
+        self.shared.publish_transport(transport);
+
+        let Some(writer) = self.writer.as_mut() else {
+            return ProcessStatus::KeepAlive;
+        };
+
+        let playing = transport.playing;
+        if playing && !self.was_playing && self.params.clear_on_play.load(Ordering::Relaxed) {
+            writer.clear();
         }
+        self.was_playing = playing;
+        self.shared
+            .publish_song_position(transport, writer.position(), writer.recorder().sample_rate());
 
-        let chunk_size = self.remaining_waveform_samples.len();
+        // The audio passes through untouched; we only listen.
+        writer.write(buffer.as_slice_immutable());
 
-        for channel_samples in buffer.iter_samples() {
-            // Mono mixdown of this time step
-            let n = channel_samples.len() as f32;
-            let mono = channel_samples.into_iter().map(|s| *s).sum::<f32>() / n;
-
-            // Append to the fixed-size buffer
-            self.remaining_waveform_samples[self.remaining_len] = mono;
-            self.remaining_len += 1;
-
-            // Reduce to one waveform point and reset
-            if self.remaining_len == chunk_size {
-                let average =
-                    self.remaining_waveform_samples.iter().sum::<f32>() / chunk_size as f32;
-                self.waveform_writer.push(&[average]);
-                self.remaining_len = 0;
-            }
-        }
-
-        // Use try_recv so it doesn't block
-        while let Ok(message) = self.message_receiver.try_recv() {
-            match message {
-                message::PluginMessage::ClearBuffer => todo!(),
-                message::PluginMessage::SaveClip => todo!(),
-                message::PluginMessage::UpdateBufferSize => todo!(),
-            }
-        }
-
-        ProcessStatus::Normal
+        // Keep being processed while the input is silent. Hosts that suspend silent plugins would
+        // otherwise stop the timeline and squash pauses out of the recording.
+        ProcessStatus::KeepAlive
     }
 
     fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
-        let params = self.params.clone();
-        let egui_state = params.egui_state.clone();
-        let editor_state = self.editor_state.clone();
-
-        create_egui_editor(
-            params.egui_state.clone(),
-            editor_state,
-            move |ctx, _| {
-                editor::build_ui(ctx);
-            },
-            move |ctx, _, editor_state| {
-                editor::update_ui(ctx, editor_state, &egui_state, &params);
-            },
-        )
+        editor::create(self.params.clone(), self.shared.clone())
     }
 }
 
