@@ -567,3 +567,34 @@ fn render_previews() {
     h.wait(0.3);
     h.save(&dir.join("8-dark-min-size-double-click.bmp"));
 }
+
+/// The pictures in the README, as BMPs in `PREVIEW_DIR` (default `target/preview`). Convert them
+/// to PNG for `docs/images`, e.g. with `sips -s format png`.
+#[test]
+#[ignore]
+fn render_readme_images() {
+    let dir = std::env::var_os("PREVIEW_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("target/preview"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let size = (super::DEFAULT_SIZE.0 as f32, super::DEFAULT_SIZE.1 as f32);
+
+    // Beats mode on a drum loop: a one-bar selection with its drag-out half hovered.
+    let mut h = Harness::with_audio(size, ThemeType::Dark, BufferSizeUnit::Beats, hot_mix(9.0, 0.45));
+    h.state.prefs.set_clips_folder(dir.join("clips")).unwrap();
+    h.wait(0.1);
+    h.drag(pos2(186.0, 150.0), pos2(357.0, 150.0), 8);
+    let selection = h.selection().expect("dragging selects");
+    let middle = 7.0 + 706.0 * (selection.start as f32 + selection.len as f32 / 2.0) / 384_000.0;
+    h.move_to(pos2(middle, 155.0));
+    h.wait(0.5);
+    h.save(&dir.join("dark.bmp"));
+
+    // The light theme with the settings open.
+    let mut h = Harness::new(size, ThemeType::Light, BufferSizeUnit::Seconds, 7.0);
+    h.wait(0.1);
+    h.drag(pos2(170.0, 120.0), pos2(320.0, 120.0), 8);
+    h.click(h.rect_of(Id::new("settings")).center());
+    h.wait(0.5);
+    h.save(&dir.join("light-settings.bmp"));
+}
