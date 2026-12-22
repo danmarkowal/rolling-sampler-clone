@@ -39,6 +39,8 @@ struct Harness {
     ctx: Context,
     state: EditorState,
     params: Arc<RollingSamplerCloneParams>,
+    /// Stands in for the audio thread, to keep recording while the editor is open.
+    writer: RecorderWriter,
     size: (f32, f32),
     time: f64,
     pointer: Pos2,
@@ -74,6 +76,7 @@ impl Harness {
             ctx,
             state: EditorState::new(shared, prefs),
             params,
+            writer,
             size,
             time: 10.0,
             pointer: Pos2::ZERO,
@@ -131,6 +134,15 @@ impl Harness {
 
     fn wait(&mut self, seconds: f64) {
         for _ in 0..(seconds / FRAME).ceil() as usize {
+            self.frame(Vec::new());
+        }
+    }
+
+    /// Shows frames while a steady tone is being recorded, like when the transport is playing.
+    fn record(&mut self, seconds: f64) {
+        let block = [0.5f32; (SAMPLE_RATE as f64 * FRAME) as usize];
+        for _ in 0..(seconds / FRAME).ceil() as usize {
+            self.writer.write(&[&block, &block]);
             self.frame(Vec::new());
         }
     }
@@ -360,6 +372,39 @@ fn write_bmp(path: &Path, width: usize, height: usize, pixels: &[[f32; 4]]) -> s
         out.resize(out.len() + row - width * 3, 0);
     }
     std::fs::write(path, out)
+}
+
+/// Clearing the buffer while audio is being recorded (the Clear button, or Reset on Play when the
+/// transport starts) leaves the audio from before it in the previous pass. Copying a selection
+/// that reaches past the write cursor into that audio used to panic, taking the host down.
+#[test]
+fn copying_across_the_write_cursor_after_a_clear() {
+    let dir = std::env::temp_dir().join(format!("rsc-copy-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let size = (super::DEFAULT_SIZE.0 as f32, super::DEFAULT_SIZE.1 as f32);
+    let mut h = Harness::new(size, ThemeType::Dark, BufferSizeUnit::Seconds, 7.0);
+    h.state.prefs.set_clips_folder(dir.clone()).unwrap();
+    h.params.trim_silence.store(false, Ordering::Relaxed);
+    h.wait(0.1);
+    h.writer.clear();
+    h.record(1.0);
+    h.drag(pos2(30.0, 90.0), pos2(300.0, 90.0), 6);
+    h.record(0.1);
+
+    // What was recorded since the clear, then silence where the cleared audio was.
+    let selection = h.selection().expect("dragging selects");
+    let clip = h.state.prepare_clip(&h.params).expect("part of the selection is audible");
+    assert_eq!(clip.frames() as i64, selection.len);
+    for channel in &clip.channels {
+        let audible = channel.iter().take_while(|&&sample| sample == 0.5).count();
+        assert!(audible > 0 && audible < channel.len(), "{audible} of {}", channel.len());
+        assert!(channel[audible..].iter().all(|&sample| sample == 0.0));
+    }
+
+    // The same through the shortcut, up to the pasteboard (which needs the main thread).
+    h.key_with(Key::C, Modifiers::COMMAND);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "the clip was saved");
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
