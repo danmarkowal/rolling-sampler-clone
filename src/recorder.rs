@@ -225,8 +225,11 @@ impl Recorder {
         if start >= end {
             return;
         }
-        let read_start = start.clamp(valid.0, valid.1.max(valid.0));
-        let read_end = end.clamp(read_start, valid.1.max(read_start));
+        // The part of the range to read. It's clamped to `[start, end)`, not to `valid`, so that a
+        // range entirely outside `valid` (e.g. from before the last clear) comes out empty here
+        // and `lead` and `tail` can't underflow.
+        let read_start = valid.0.clamp(start, end);
+        let read_end = valid.1.clamp(read_start, end);
         let lead = (read_start - start) as usize;
         let tail = (end - read_end) as usize;
 
@@ -386,6 +389,26 @@ mod tests {
         assert!(out[0][..50].iter().all(|&s| s == 0.0));
         assert!(out[0][50..150].iter().all(|&s| s == 0.25));
         assert!(out[0][150..].iter().all(|&s| s == 0.0));
+    }
+
+    #[test]
+    fn ranges_entirely_outside_the_valid_range_read_as_silence() {
+        let recorder = Arc::new(Recorder::new(1000.0, 1, 10_000, 0));
+        let mut writer = RecorderWriter::new(recorder.clone());
+        writer.write(&[vec![0.5f32; 300]]);
+
+        // Before, touching, inside, around and after the valid range, and with nothing valid.
+        let valid = (100, 200);
+        for (start, end) in [(0, 50), (0, 100), (50, 150), (120, 180), (50, 250), (150, 250), (200, 250), (220, 250)] {
+            for valid in [valid, (300, 300)] {
+                let mut out = vec![vec![1.0]];
+                recorder.append_frames(start, end, valid, &mut out);
+                let expected: Vec<f32> = std::iter::once(1.0)
+                    .chain((start..end).map(|p| if (valid.0..valid.1).contains(&p) { 0.5 } else { 0.0 }))
+                    .collect();
+                assert_eq!(out[0], expected, "{start}..{end} of {valid:?}");
+            }
+        }
     }
 
     #[test]
