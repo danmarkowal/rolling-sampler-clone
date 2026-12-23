@@ -34,6 +34,15 @@
 //!   position) and give the view keyboard focus, so the editor's shortcuts work after a click.
 //!   Mouse-entered events report the position too, so hovering works straight away.
 //!
+//! # The title bar
+//!
+//! The editor's top bar takes over from the title bar of the host's window, when that window holds
+//! nothing but the editor (see [`remove_title_bar`]). The window stays a titled one, since AppKit
+//! doesn't give a borderless panel the keyboard; its content just extends over the title bar,
+//! which is hidden. Live works out the window's size from its style every time, so it keeps
+//! fitting the editor. Changing, moving or closing the window can call back into baseview, so all
+//! of that is put off until the frame callback is over.
+//!
 //! # The mouse cursor
 //!
 //! egui-baseview leaves the cursor alone on macOS, so the editor tells [`set_cursor`] which one it
@@ -59,7 +68,7 @@ use objc2_app_kit::{
     NSApplication, NSApplicationWillBecomeActiveNotification, NSBitmapImageRep, NSCursor,
     NSCursorFrameResizeDirections, NSCursorFrameResizePosition, NSDeviceRGBColorSpace,
     NSDraggingItem, NSEvent, NSEventModifierFlags, NSEventType, NSImage,
-    NSPasteboard, NSPasteboardWriting, NSView, NSWindow, NSWorkspace,
+    NSPasteboard, NSPasteboardWriting, NSView, NSWindow, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{
     NSArray, NSBundle, NSInteger, NSNotificationCenter, NSPoint, NSProcessInfo, NSRect, NSSize,
@@ -395,6 +404,22 @@ fn register_source_class(salt: usize) -> &'static AnyClass {
             sel!(rscAnnouncePasteboard:),
             announce_pasteboard as extern "C-unwind" fn(_, _, _),
         );
+        builder.add_method(
+            sel!(rscCheckPointer:),
+            check_pointer as extern "C-unwind" fn(_, _, _),
+        );
+        builder.add_method(
+            sel!(rscRemoveTitleBar:),
+            remove_title_bar_now as extern "C-unwind" fn(_, _, _),
+        );
+        builder.add_method(
+            sel!(rscDragWindow:),
+            drag_window_now as extern "C-unwind" fn(_, _, _),
+        );
+        builder.add_method(
+            sel!(rscCloseWindow:),
+            close_window_now as extern "C-unwind" fn(_, _, _),
+        );
     }
     if let Some(protocol) = AnyProtocol::get(c"NSDraggingSource") {
         builder.add_protocol(protocol);
@@ -487,6 +512,170 @@ extern "C-unwind" fn announce_pasteboard(_this: &AnyObject, _sel: Sel, _argument
     }
 }
 
+/// Calls `selector` on the helper with the editor's view, once the current callback is over.
+fn defer_with_view(parent: &ParentWindow, selector: Sel) {
+    if MainThreadMarker::new().is_none() {
+        return;
+    }
+    let Some(view) = parent.hooked_view() else {
+        return;
+    };
+    // SAFETY: the hooked view is alive until `unhook_editor_view`, and `performSelector` retains
+    // it. The selectors are registered on the helper's class with matching signatures.
+    unsafe {
+        let _: () = msg_send![
+            helper(),
+            performSelector: selector,
+            withObject: &*(view as *const AnyObject),
+            afterDelay: 0.0f64
+        ];
+    }
+}
+
+/// Hides the title bar of the window the editor is in, if the editor is all there is in it. Call
+/// every frame: the host may put the editor in its window some time after opening it.
+pub(crate) fn remove_title_bar(parent: &ParentWindow) {
+    const ATTEMPTS: usize = 120;
+    if parent.is_title_bar_removed() || parent.title_bar_attempts.load(Ordering::Relaxed) >= ATTEMPTS {
+        return;
+    }
+    // Not every frame: the last attempt may still be waiting for the run loop.
+    if parent.title_bar_attempts.fetch_add(1, Ordering::Relaxed) % 10 == 0 {
+        defer_with_view(parent, sel!(rscRemoveTitleBar:));
+    }
+}
+
+/// Lets the user move the window for as long as the mouse button stays down.
+pub(crate) fn drag_window(parent: &ParentWindow) {
+    defer_with_view(parent, sel!(rscDragWindow:));
+}
+
+/// Closes the window like its close button would.
+pub(crate) fn close_window(parent: &ParentWindow) {
+    defer_with_view(parent, sel!(rscCloseWindow:));
+}
+
+/// The editor's view passed to a deferred method, and its window, if the editor is still open.
+fn open_editor(view: *mut AnyObject) -> Option<(Retained<NSView>, Retained<NSWindow>)> {
+    let pointer = view as usize;
+    if !HOOKED_VIEWS.with(|views| views.borrow().iter().any(|hooked| hooked.view == pointer)) {
+        return None;
+    }
+    // SAFETY: only ever scheduled with the hooked `NSView`, which `performSelector` keeps alive.
+    let view = unsafe { Retained::retain(view.cast::<NSView>()) }?;
+    let window = view.window()?;
+    Some((view, window))
+}
+
+extern "C-unwind" fn remove_title_bar_now(_this: &AnyObject, _sel: Sel, view: *mut AnyObject) {
+    let Some((view, window)) = open_editor(view) else {
+        return;
+    };
+    let pointer = Retained::as_ptr(&view) as usize;
+    let Some(removed) = HOOKED_VIEWS.with(|views| {
+        let views = views.borrow();
+        views.iter().find(|hooked| hooked.view == pointer).map(|hooked| hooked.title_bar_removed.clone())
+    }) else {
+        return;
+    };
+    let style = window.styleMask();
+    if removed.load(Ordering::Relaxed)
+        || !style.contains(NSWindowStyleMask::Titled)
+        || style.contains(NSWindowStyleMask::FullScreen)
+    {
+        return;
+    }
+    // Hosts that show controls of their own around the editor need their window as it is.
+    let content = window.contentRectForFrameRect(window.frame());
+    let editor = view.bounds().size;
+    let close_to = |a: f64, b: f64| (a - b).abs() <= 2.0;
+    if !close_to(editor.width, content.size.width) || !close_to(editor.height, content.size.height) {
+        return;
+    }
+
+    if !style.contains(NSWindowStyleMask::FullSizeContentView) {
+        let frame = window.frame();
+        let view_frame = view.frame();
+        let responder = window.firstResponder();
+        window.setStyleMask(style | NSWindowStyleMask::FullSizeContentView);
+        // As large as the editor again, with the top edge where it was.
+        let mut fitted = window.frameRectForContentRect(content);
+        fitted.origin.x = frame.origin.x;
+        fitted.origin.y = frame.origin.y + frame.size.height - fitted.size.height;
+        window.setFrame_display(fitted, true);
+        if view.frame() != view_frame {
+            view.setFrame(view_frame);
+        }
+        if let Some(responder) = responder {
+            window.makeFirstResponder(Some(&responder));
+        }
+    }
+    window.setTitlebarAppearsTransparent(true);
+    hide_title_bar_views(&window);
+    removed.store(true, Ordering::Relaxed);
+}
+
+/// Hides the buttons and the title. Hiding what holds them also keeps the invisible title bar from
+/// taking clicks meant for the editor underneath.
+fn hide_title_bar_views(window: &NSWindow) {
+    // SAFETY: these are `NSWindow`'s and `NSView`'s documented methods. 1 is
+    // `NSWindowTitleHidden`, and 0 to 2 are the close, minimise and zoom buttons.
+    unsafe {
+        let _: () = msg_send![window, setTitleVisibility: 1 as NSInteger];
+        for button in 0..3usize {
+            let button: Option<Retained<NSView>> = msg_send![window, standardWindowButton: button];
+            let Some(button) = button else {
+                continue;
+            };
+            button.setHidden(true);
+            let container = button.superview().and_then(|bar| bar.superview());
+            if let Some(container) = container {
+                let object: &AnyObject = (*container).as_ref();
+                if object.class().name().to_bytes().windows(8).any(|part| part == b"Titlebar") {
+                    container.setHidden(true);
+                }
+            }
+        }
+    }
+}
+
+extern "C-unwind" fn drag_window_now(this: &AnyObject, sel: Sel, view: *mut AnyObject) {
+    let event = LAST_MOUSE_DOWN.with(|last| last.borrow_mut().take());
+    let (Some((_, window)), Some(event)) = (open_editor(view), event) else {
+        return;
+    };
+    if NSEvent::pressedMouseButtons() & 1 == 0 {
+        return;
+    }
+    window.performWindowDragWithEvent(&event);
+    // The window server swallows the mouse-up.
+    deliver_mouse_up(this, sel, view);
+}
+
+extern "C-unwind" fn close_window_now(_this: &AnyObject, _sel: Sel, view: *mut AnyObject) {
+    let Some((_view, window)) = open_editor(view) else {
+        return;
+    };
+    // What `performClose:` does, which refuses without a visible close button.
+    // SAFETY: `windowShouldClose:` is a window delegate method that takes the window.
+    let should_close = unsafe {
+        let delegate: Option<Retained<AnyObject>> = msg_send![&*window, delegate];
+        match delegate {
+            Some(delegate) => {
+                let asks: Bool = msg_send![&*delegate, respondsToSelector: sel!(windowShouldClose:)];
+                !asks.as_bool() || {
+                    let should: Bool = msg_send![&*delegate, windowShouldClose: &*window];
+                    should.as_bool()
+                }
+            }
+            None => true,
+        }
+    };
+    if should_close {
+        window.close();
+    }
+}
+
 /// The real modifier keys, straight from the hardware. egui-baseview's own idea of them goes stale:
 /// it clears Command on every mouse move and misses releases while the window isn't key.
 pub(crate) fn live_modifiers(mut modifiers: Modifiers) -> Modifiers {
@@ -515,6 +704,8 @@ thread_local! {
     static HOOKED_VIEWS: RefCell<Vec<HookedView>> = const { RefCell::new(Vec::new()) };
     /// Key codes whose key-down went to the editor, so that their key-up goes there too.
     static KEYS_TO_EDITOR: Cell<u128> = const { Cell::new(0) };
+    /// The latest press in an editor, which is what moving its window starts from.
+    static LAST_MOUSE_DOWN: RefCell<Option<Retained<NSEvent>>> = const { RefCell::new(None) };
 }
 
 struct HookedView {
@@ -523,6 +714,7 @@ struct HookedView {
     typing: Arc<AtomicBool>,
     /// The cursor the editor wants, as from [`cursor_code`].
     cursor: Arc<AtomicU8>,
+    title_bar_removed: Arc<AtomicBool>,
 }
 
 type EventHandler = extern "C-unwind" fn(&AnyObject, Sel, *mut NSEvent);
@@ -563,6 +755,11 @@ pub(crate) fn hook_editor_view(parent: &ParentWindow) {
     // original through the alias registered for it.
     unsafe {
         hook(class, sel!(hitTest:), sel!(rscOriginalHitTest:), hit_test_imp);
+        // Presses in the area of the hidden title bar are the editor's; AppKit would move the
+        // window instead.
+        let class_pointer = class as *const AnyClass as *mut AnyClass;
+        let can_move = std::mem::transmute::<extern "C-unwind" fn(&AnyObject, Sel) -> Bool, Imp>(can_move_window);
+        ffi::class_replaceMethod(class_pointer, sel!(mouseDownCanMoveWindow), can_move, c"B@:".as_ptr());
         hook(class, sel!(keyDown:), sel!(rscOriginalKeyDown:), handler(key_down));
         hook(class, sel!(keyUp:), sel!(rscOriginalKeyUp:), handler(key_up));
         hook(
@@ -578,6 +775,7 @@ pub(crate) fn hook_editor_view(parent: &ParentWindow) {
         hook(class, sel!(mouseExited:), sel!(rscOriginalMouseExited:), handler(mouse_exited));
         hook(class, sel!(mouseMoved:), sel!(rscOriginalMouseMoved:), handler(mouse_moved));
         hook(class, sel!(mouseDragged:), sel!(rscOriginalMouseDragged:), handler(mouse_dragged));
+        hook(class, sel!(scrollWheel:), sel!(rscOriginalScrollWheel:), handler(scroll_wheel));
         hook(class, sel!(cursorUpdate:), sel!(rscOriginalCursorUpdate:), handler(cursor_update));
     }
 
@@ -589,9 +787,13 @@ pub(crate) fn hook_editor_view(parent: &ParentWindow) {
             view: pointer,
             typing: parent.typing_flag(),
             cursor: parent.cursor_slot(),
+            title_bar_removed: parent.title_bar_removed.clone(),
         });
     });
     parent.set_hooked_view(pointer);
+    // A new window, with a title bar of its own.
+    parent.title_bar_removed.store(false, Ordering::Relaxed);
+    parent.title_bar_attempts.store(0, Ordering::Relaxed);
 }
 
 /// Forgets the view hooked for `parent`. Call before the editor closes.
@@ -817,7 +1019,14 @@ fn take_keyboard_focus(this: &AnyObject) {
     }
 }
 
+extern "C-unwind" fn can_move_window(_this: &AnyObject, _sel: Sel) -> Bool {
+    Bool::NO
+}
+
 extern "C-unwind" fn mouse_down(this: &AnyObject, _sel: Sel, event: *mut NSEvent) {
+    // SAFETY: AppKit passes a valid event or nil.
+    let press = unsafe { Retained::retain(event) };
+    LAST_MOUSE_DOWN.with(|last| *last.borrow_mut() = press);
     report_pointer(this, event);
     take_keyboard_focus(this);
     // SAFETY: the alias holds baseview's `mouseDown:`.
@@ -839,6 +1048,62 @@ extern "C-unwind" fn other_mouse_down(this: &AnyObject, _sel: Sel, event: *mut N
     // SAFETY: the alias holds baseview's `otherMouseDown:`.
     unsafe {
         let _: () = msg_send![this, rscOriginalOtherMouseDown: event];
+    }
+}
+
+/// Scrolling reaches the view under the pointer even while another app is active, but pointer moves
+/// don't, and egui ignores scrolling when it doesn't know where the pointer is.
+extern "C-unwind" fn scroll_wheel(this: &AnyObject, _sel: Sel, event: *mut NSEvent) {
+    report_pointer(this, event);
+    // SAFETY: the alias holds baseview's `scrollWheel:`.
+    unsafe {
+        let _: () = msg_send![this, rscOriginalScrollWheel: event];
+    }
+    if !app_is_active() {
+        watch_pointer(this);
+    }
+}
+
+fn app_is_active() -> bool {
+    MainThreadMarker::new().is_none_or(|mtm| NSApplication::sharedApplication(mtm).isActive())
+}
+
+/// Checks on the pointer shortly, since nothing says when it leaves while another app is active.
+fn watch_pointer(view: &AnyObject) {
+    const INTERVAL: f64 = 0.2;
+    // SAFETY: `rscCheckPointer:` is registered on the helper's class, and `performSelector`
+    // retains the view. Cancelling first keeps it to one check at a time per view.
+    unsafe {
+        let _: () = msg_send![
+            NSObject::class(),
+            cancelPreviousPerformRequestsWithTarget: helper(),
+            selector: sel!(rscCheckPointer:),
+            object: view
+        ];
+        let _: () = msg_send![
+            helper(),
+            performSelector: sel!(rscCheckPointer:),
+            withObject: view,
+            afterDelay: INTERVAL
+        ];
+    }
+}
+
+extern "C-unwind" fn check_pointer(_this: &AnyObject, _sel: Sel, view: *mut AnyObject) {
+    let Some((view, window)) = open_editor(view) else {
+        return;
+    };
+    let object: &AnyObject = (*view).as_ref();
+    let pointer = view.convertPoint_fromView(window.mouseLocationOutsideOfEventStream(), None);
+    let size = view.bounds().size;
+    let inside = (0.0..size.width).contains(&pointer.x) && (0.0..size.height).contains(&pointer.y);
+    if !inside {
+        // SAFETY: neither baseview's `mouseExited:` nor the hook reads the event.
+        unsafe {
+            let _: () = msg_send![object, mouseExited: std::ptr::null_mut::<NSEvent>()];
+        }
+    } else if !app_is_active() {
+        watch_pointer(object);
     }
 }
 

@@ -27,6 +27,9 @@ struct Stored {
     show_hints: bool,
     bar_folded: bool,
     clips_folder: Option<PathBuf>,
+    /// Whether the top bar replaces the window's title bar where that's possible. There's no
+    /// control for it; it's a way out for hosts that don't cope.
+    inline_title_bar: bool,
 }
 
 impl Default for Stored {
@@ -36,6 +39,7 @@ impl Default for Stored {
             show_hints: true,
             bar_folded: false,
             clips_folder: None,
+            inline_title_bar: true,
         }
     }
 }
@@ -47,6 +51,7 @@ pub(crate) struct Preferences {
     show_hints: AtomicBool,
     bar_folded: AtomicBool,
     clips_folder: RwLock<Option<PathBuf>>,
+    inline_title_bar: bool,
     /// Instances on different threads could save at the same time.
     saving: Mutex<()>,
 }
@@ -87,6 +92,7 @@ impl Preferences {
             show_hints: AtomicBool::new(stored.show_hints),
             bar_folded: AtomicBool::new(stored.bar_folded),
             clips_folder: RwLock::new(stored.clips_folder.filter(|folder| folder.is_absolute())),
+            inline_title_bar: stored.inline_title_bar,
             saving: Mutex::new(()),
         }
     }
@@ -121,6 +127,10 @@ impl Preferences {
         }
     }
 
+    pub fn inline_title_bar(&self) -> bool {
+        self.inline_title_bar
+    }
+
     /// The folder the user picked for clips, if they did.
     pub fn clips_folder(&self) -> Option<PathBuf> {
         self.clips_folder.read().ok().and_then(|folder| folder.clone())
@@ -140,6 +150,7 @@ impl Preferences {
             show_hints: self.show_hints(),
             bar_folded: self.bar_folded(),
             clips_folder: self.clips_folder(),
+            inline_title_bar: self.inline_title_bar,
         }
     }
 
@@ -185,6 +196,7 @@ mod tests {
                 show_hints: false,
                 bar_folded: true,
                 clips_folder: Some(folder),
+                inline_title_bar: true,
             }
         );
 

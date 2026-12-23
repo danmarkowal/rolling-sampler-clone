@@ -11,16 +11,16 @@ use nih_plug::prelude::ParentWindowHandle;
 mod macos;
 #[cfg(target_os = "macos")]
 pub(crate) use macos::{
-    copy_file_to_clipboard, hook_editor_view, live_modifiers, set_cursor, start_file_drag,
-    unhook_editor_view,
+    close_window, copy_file_to_clipboard, drag_window, hook_editor_view, live_modifiers,
+    remove_title_bar, set_cursor, start_file_drag, unhook_editor_view,
 };
 
 #[cfg(not(target_os = "macos"))]
 mod unsupported;
 #[cfg(not(target_os = "macos"))]
 pub(crate) use unsupported::{
-    copy_file_to_clipboard, hook_editor_view, live_modifiers, set_cursor, start_file_drag,
-    unhook_editor_view,
+    close_window, copy_file_to_clipboard, drag_window, hook_editor_view, live_modifiers,
+    remove_title_bar, set_cursor, start_file_drag, unhook_editor_view,
 };
 
 #[derive(Debug)]
@@ -59,9 +59,24 @@ pub(crate) struct ParentWindow {
     /// The mouse cursor the editor wants while the pointer is over it, encoded by the platform
     /// module (macOS).
     cursor: Arc<AtomicU8>,
+    /// Whether the window's own title bar has been removed, so the editor's top bar has to do its
+    /// job (macOS).
+    title_bar_removed: Arc<AtomicBool>,
+    /// How often removing it has been tried since the editor opened.
+    title_bar_attempts: AtomicUsize,
 }
 
 impl ParentWindow {
+    /// Whether the editor's top bar stands in for the window's title bar.
+    pub fn is_title_bar_removed(&self) -> bool {
+        self.title_bar_removed.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub fn set_title_bar_removed_for_tests(&self) {
+        self.title_bar_removed.store(true, Ordering::Relaxed);
+    }
+
     pub fn attach(&self, handle: ParentWindowHandle) {
         let raw = match handle {
             ParentWindowHandle::AppKitNsView(view) => view as usize,

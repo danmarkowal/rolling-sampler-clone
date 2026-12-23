@@ -33,6 +33,13 @@ pub(crate) fn hook_editor_view(_parent: &ParentWindow) {}
 
 pub(crate) fn unhook_editor_view(_parent: &ParentWindow) {}
 
+/// The host's title bar stays.
+pub(crate) fn remove_title_bar(_parent: &ParentWindow) {}
+
+pub(crate) fn drag_window(_parent: &ParentWindow) {}
+
+pub(crate) fn close_window(_parent: &ParentWindow) {}
+
 /// egui's own modifier state is accurate enough here.
 pub(crate) fn live_modifiers(modifiers: Modifiers) -> Modifiers {
     modifiers

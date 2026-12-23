@@ -10,7 +10,7 @@ use crossbeam::channel::{self, Receiver, TryRecvError};
 use nih_plug::prelude::{Editor, GuiContext, ParentWindowHandle};
 use nih_plug_egui::egui::{
     self, Align, Align2, Area, Context, CursorIcon, Event, FontData, FontDefinitions, FontFamily,
-    Id, Key, LayerId, Order, Pos2, Rect, Sense, TextEdit, Ui, UiBuilder, Vec2, emath::TSTransform,
+    Id, Key, LayerId, Order, PointerButton, Pos2, Rect, Sense, TextEdit, Ui, UiBuilder, Vec2, emath::TSTransform,
     emath::easing, pos2, text::{CCursor, CCursorRange}, vec2,
 };
 use nih_plug_egui::{EguiState, create_egui_editor, resizable_window::ResizableWindow};
@@ -47,10 +47,13 @@ pub(crate) const DEFAULT_SIZE: (u32, u32) = (720, 200);
 const MIN_SIZE: Vec2 = vec2(600.0, 150.0);
 const BAR_HEIGHT: f32 = 32.0;
 /// The top bar's height while it's folded away.
-const FOLDED_BAR_HEIGHT: f32 = 16.0;
+const FOLDED_BAR_HEIGHT: f32 = 24.0;
 /// Where the fold triangle sits, from the bar's left edge, and how much room it takes.
 const FOLD_X: f32 = 19.0;
 const FOLD_WIDTH: f32 = 12.0;
+/// How far the triangle and everything after it move over for the close button, which is there
+/// when the top bar stands in for the window's title bar.
+const CLOSE_ROOM: f32 = 20.0;
 const BAND_MARGIN: f32 = 7.0;
 const FIELD_HEIGHT: f32 = 20.0;
 /// The waveform can be drawn this many dB larger or smaller.
@@ -280,6 +283,9 @@ impl EditorState {
 
         self.handle_shortcuts(ctx, params);
         self.update_cursor(ctx);
+        if self.prefs.inline_title_bar() {
+            platform::remove_title_bar(&self.shared.parent_window);
+        }
         // While a text field has focus, every key goes to the editor rather than the host.
         self.shared.parent_window.set_typing(ctx.wants_keyboard_input());
     }
@@ -364,7 +370,15 @@ impl EditorState {
     ) -> bool {
         let ctx = ui.ctx().clone();
         let id = Id::new("fold-bar");
-        let triangle = Rect::from_center_size(pos2(bar.left() + FOLD_X, bar.center().y), Vec2::splat(FOLD_WIDTH));
+        let in_charge = self.shared.parent_window.is_title_bar_removed();
+        if in_charge {
+            // Underneath the controls, so only what they leave free moves the window.
+            let grip = ui.interact(bar, Id::new("window-grip"), Sense::click_and_drag());
+            if grip.drag_started_by(PointerButton::Primary) {
+                platform::drag_window(&self.shared.parent_window);
+            }
+        }
+        let triangle = Rect::from_center_size(pos2(bar.left() + FOLD_X + self.close_room(), bar.center().y), Vec2::splat(FOLD_WIDTH));
         let hit = if folded { bar } else { triangle.expand(5.0) };
         let response = ui
             .interact(hit, id, Sense::click())
@@ -387,7 +401,18 @@ impl EditorState {
             let pos = pos2(triangle.right() + 6.0, bar.center().y - text.size().y / 2.0);
             painter.with_clip_rect(bar).galley(pos, text, pal.text_dim.gamma_multiply(label_t * label_t));
         }
+        if in_charge {
+            let center = pos2(bar.left() + FOLD_X - 2.0, bar.center().y);
+            if widgets::close_button(ui, center, Id::new("close-window"), pal).on_hover_text("Close").clicked() {
+                platform::close_window(&self.shared.parent_window);
+            }
+        }
         response.clicked()
+    }
+
+    /// See [`CLOSE_ROOM`].
+    fn close_room(&self) -> f32 {
+        if self.shared.parent_window.is_title_bar_removed() { CLOSE_ROOM } else { 0.0 }
     }
 
     /// The controls in the top bar. They're laid out for the open bar and slide up out of sight
@@ -438,7 +463,7 @@ impl EditorState {
         let gear = Rect::from_center_size(pos2(bar.right() - pad - gear_size / 2.0, cy), Vec2::splat(gear_size));
         let controls = buffer_label.size().x + label_gap + value_width + unit_width + gap
             + play_label.size().x + label_gap + check_size + gap + clear_width;
-        let start = FOLD_X + FOLD_WIDTH / 2.0 + 10.0;
+        let start = FOLD_X + self.close_room() + FOLD_WIDTH / 2.0 + 10.0;
         let show_title = start + title.size().x + gap + controls <= gear.left() - 12.0;
 
         let mut x = bar.left() + start;

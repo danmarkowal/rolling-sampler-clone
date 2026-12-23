@@ -13,6 +13,7 @@ A VST3 plugin that's always recording. Put it on a track and play. When somethin
 - **Quick selections:** drag to select, or double-click a sound to select all of it. Selections snap to a beat grid that follows the song position, and the grid lines itself up with the audio when latency from other plugins makes it arrive late.
 - **A view that stays put:** the waveform never scrolls while recording. Pan it with Option+drag or by dragging with the middle mouse button.
 - **Readable waveform:** smoothed and centred, with adjustable gain, and smoothing that backs off for long buffers.
+- **No title bar** on macOS: the plugin's own top bar moves and closes the window.
 - Dark and light themes, a top bar that folds away, and hints for every gesture.
 - Audio passes through untouched, and the audio thread never allocates.
 

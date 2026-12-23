@@ -127,6 +127,20 @@ fn paint_gear(
     painter.circle_filled(center, radius * 0.3, hole);
 }
 
+/// A small cross that closes the window.
+pub(crate) fn close_button(ui: &mut Ui, center: Pos2, id: Id, pal: &Palette) -> Response {
+    let response = ui.interact(Rect::from_center_size(center, Vec2::splat(16.0)), id, Sense::click());
+    let hover = hover_t(ui.ctx(), id, response.hovered());
+    let press = press_t(ui.ctx(), id, response.is_pointer_button_down_on());
+    let arm = 4.0 * (1.0 - 0.12 * press);
+    let stroke = Stroke::new(1.5f32, lerp_color(lerp_color(pal.text, pal.text_dim, 0.3), pal.text, hover));
+    let painter = ui.painter();
+    painter.rect_filled(Rect::from_center_size(center, Vec2::splat(15.0)), 3.0, pal.field_hover.gamma_multiply(hover));
+    painter.line_segment([center - Vec2::splat(arm), center + Vec2::splat(arm)], stroke);
+    painter.line_segment([center + vec2(-arm, arm), center + vec2(arm, -arm)], stroke);
+    response
+}
+
 /// A flat push button with a text label.
 pub(crate) fn text_button(ui: &mut Ui, rect: Rect, id: Id, label: &str, pal: &Palette) -> Response {
     let response = ui.interact(rect, id, Sense::click());

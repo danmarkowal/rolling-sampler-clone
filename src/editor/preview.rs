@@ -633,6 +633,14 @@ fn render_loud_previews() {
         h.move_to(pos2(310.0, 160.0));
         h.wait(0.5);
         h.save(&dir.join(format!("31-{name}-loud-selection-hover.bmp")));
+        // The top bar standing in for the title bar, open and folded.
+        let mut h = Harness::with_audio(size, theme, BufferSizeUnit::Beats, hot_mix(12.0, 0.45));
+        h.state.shared.parent_window.set_title_bar_removed_for_tests();
+        h.wait(0.3);
+        h.save(&dir.join(format!("33-{name}-title-bar.bmp")));
+        h.state.prefs.set_bar_folded(true);
+        h.wait(0.5);
+        h.save(&dir.join(format!("34-{name}-title-bar-folded.bmp")));
         let mut h = Harness::with_audio(size, theme, BufferSizeUnit::Beats, hot_mix(12.0, 0.45));
         h.wait(0.1);
         h.click(h.rect_of(Id::new("settings")).center());
