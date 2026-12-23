@@ -3,7 +3,8 @@
 //!
 //! They're kept in a file in the plugin's folder and shared by every instance in the process, so
 //! changing one anywhere changes it everywhere, and new instances start with them. Settings that
-//! change what the plugin does with audio (snapping, trimming, smoothing, resetting on play) are
+//! change what the plugin does with audio (snapping, trimming, clearing on play, pausing in
+//! silence) or that depend on it (the waveform's smoothing and gain, the grid offset) are
 //! saved with each instance in the project instead.
 
 use std::io;

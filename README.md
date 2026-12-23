@@ -8,11 +8,11 @@ A VST3 plugin that's always recording. Put it on a track and play. When somethin
 
 ## Features
 
-- **Rolling buffer** of 1 second to 2 minutes, set in seconds or in bars synced to the host's tempo. Resizing it keeps what's already recorded, and *Reset on Play* clears it whenever the transport starts.
+- **Rolling buffer** of 1 second to 2 minutes, set in seconds or in bars synced to the host's tempo. Resizing it keeps what's already recorded, and *Clear on Play* clears it whenever the transport starts. *Pause when silent* stops recording when there's nothing to hear, so silence doesn't push out what you've played.
 - **Drag clips into your DAW**, or copy them with ⌘+C and paste. Clips are saved as WAV files in a folder you choose, with silence trimmed from either end if you like.
-- **Quick selections:** drag to select, or double-click a sound to select all of it. Selections snap to a beat grid that follows the song position.
+- **Quick selections:** drag to select, or double-click a sound to select all of it. Selections snap to a beat grid that follows the song position, and the grid lines itself up with the audio when latency from other plugins makes it arrive late.
 - **A view that stays put:** the waveform never scrolls while recording. Pan it with Option+drag or by dragging with the middle mouse button.
-- **Readable waveform:** smoothed and centred, with adjustable smoothing that backs off for long buffers.
+- **Readable waveform:** smoothed and centred, with adjustable gain, and smoothing that backs off for long buffers.
 - Dark and light themes, a top bar that folds away, and hints for every gesture.
 - Audio passes through untouched, and the audio thread never allocates.
 
@@ -21,7 +21,8 @@ A VST3 plugin that's always recording. Put it on a track and play. When somethin
 | ⌘+C | Copy the selection |
 | ⌘+A | Select everything recorded |
 | ⌘+Delete | Clear the buffer |
-| Shift+click | Extend the selection |
+| Shift+drag | Select again, even from inside the selection |
+| Option+scroll | Make the waveform larger or smaller |
 | Esc | Deselect |
 
 On Windows and Linux, use Ctrl instead of ⌘, Alt instead of Option, and Ctrl+Backspace to clear the buffer.

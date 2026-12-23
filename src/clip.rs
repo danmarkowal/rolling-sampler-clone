@@ -164,8 +164,8 @@ pub(crate) struct DragPreview {
 
 impl DragPreview {
     /// Draws the clip's waveform on a rounded tile, like a clip in a DAW, smoothed like the
-    /// editor's by `smoothing` (0 to 1).
-    pub fn render(clip: &Clip, scale: f32, smoothing: f32, fill: [u8; 4], wave: [u8; 4]) -> Self {
+    /// editor's by `smoothing` (0 to 1) and scaled by `gain`.
+    pub fn render(clip: &Clip, scale: f32, smoothing: f32, gain: f32, fill: [u8; 4], wave: [u8; 4]) -> Self {
         const WIDTH: f32 = 168.0;
         let scale = scale.clamp(1.0, 4.0);
         let width = (WIDTH * scale).round() as usize;
@@ -196,7 +196,7 @@ impl DragPreview {
         let spans: Vec<(f32, f32)> = levels
             .iter()
             .map(|level| {
-                let extent = (level.min(1.0) * half).max(0.5 * scale);
+                let extent = ((level * gain).min(1.0) * half).max(0.5 * scale);
                 (center - extent, center + extent)
             })
             .collect();

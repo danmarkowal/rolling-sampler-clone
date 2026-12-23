@@ -11,7 +11,7 @@ use nih_plug::prelude::{Editor, GuiContext, ParentWindowHandle};
 use nih_plug_egui::egui::{
     self, Align, Align2, Area, Context, CursorIcon, Event, FontData, FontDefinitions, FontFamily,
     Id, Key, LayerId, Order, Pos2, Rect, Sense, TextEdit, Ui, UiBuilder, Vec2, emath::TSTransform,
-    emath::easing, pos2, vec2,
+    emath::easing, pos2, text::{CCursor, CCursorRange}, vec2,
 };
 use nih_plug_egui::{EguiState, create_egui_editor, resizable_window::ResizableWindow};
 
@@ -23,6 +23,7 @@ use crate::constants::{
     TRIM_PRE_ROLL_SECONDS,
 };
 use crate::files;
+use crate::grid_sync::{Beats, GridSync};
 use crate::platform::{self, DragOutcome, DragTracker, PlatformError};
 use crate::preferences::Preferences;
 use crate::recorder::Recorder;
@@ -52,6 +53,10 @@ const FOLD_X: f32 = 19.0;
 const FOLD_WIDTH: f32 = 12.0;
 const BAND_MARGIN: f32 = 7.0;
 const FIELD_HEIGHT: f32 = 20.0;
+/// The waveform can be drawn this many dB larger or smaller.
+const MAX_WAVEFORM_GAIN: i8 = 24;
+/// The grid offsets on offer, in milliseconds.
+const GRID_OFFSET_RANGE: std::ops::RangeInclusive<f32> = -100.0..=500.0;
 
 pub(crate) fn create(
     params: Arc<RollingSamplerCloneParams>,
@@ -150,6 +155,9 @@ struct EditorState {
     recorder: Option<Arc<Recorder>>,
     recorder_generation: u64,
     view: WaveformView,
+    grid_sync: GridSync,
+    /// Scrolling with Option/Alt that hasn't made up a decibel yet.
+    gain_scroll: f32,
     toasts: Toasts,
     drag: DragTracker,
     /// The theme, hints, folded bar and clips folder, shared with every other instance.
@@ -178,6 +186,8 @@ impl EditorState {
             recorder: None,
             recorder_generation: 0,
             view: WaveformView::default(),
+            grid_sync: GridSync::default(),
+            gain_scroll: 0.0,
             toasts: Toasts::default(),
             drag: DragTracker::default(),
             prefs,
@@ -244,6 +254,7 @@ impl EditorState {
                 }
                 let layout = self.top_bar(ui, bar, open_t, !folded, params, &pal);
 
+                self.sync_grid(params);
                 let panel = band.shrink(BAND_MARGIN);
                 let options = ViewOptions {
                     target_len: self.target_frames(params),
@@ -252,10 +263,14 @@ impl EditorState {
                     // A message replaces the hint while it's up.
                     hints: self.prefs.show_hints() && !self.toasts.is_visible(),
                     smoothing: params.smoothing.load(Ordering::Relaxed).min(100) as f32 / 100.0,
+                    gain: waveform_gain(params),
+                    paused: self.shared.is_paused(),
                 };
                 let event = self.view.show(ui, panel, self.recorder.as_ref(), &options, &pal);
-                if let Some(ViewEvent::StartDragOut) = event {
-                    self.start_drag_out(ctx, params, &pal);
+                match event {
+                    Some(ViewEvent::StartDragOut) => self.start_drag_out(ctx, params, &pal),
+                    Some(ViewEvent::AdjustGain(scroll)) => self.adjust_gain(ctx, params, scroll),
+                    None => {}
                 }
                 self.toasts.paint(ui, panel, &pal);
 
@@ -280,6 +295,46 @@ impl EditorState {
         }
     }
 
+    /// Measures how late the audio arrives compared to the host's beats, and lines the grid up
+    /// with it.
+    fn sync_grid(&mut self, params: &RollingSamplerCloneParams) {
+        if !params.grid_offset_auto.load(Ordering::Relaxed) || params.buffer_size.unit.load() != BufferSizeUnit::Beats {
+            return;
+        }
+        let (Some(recorder), Some(steady_since)) = (&self.recorder, self.shared.steady_since()) else {
+            return;
+        };
+        let tempo = self.shared.tempo_info();
+        let sample_rate = recorder.sample_rate() as f64;
+        let beats = Beats {
+            origin: self.shared.bar_origin(),
+            beat: sample_rate * 60.0 / tempo.tempo * 4.0 / tempo.time_sig.1.max(1) as f64,
+        };
+        if let Some(delay) = self.grid_sync.update(recorder, steady_since, beats) {
+            let delay = (delay / sample_rate * 1000.0) as f32;
+            // Not over differences too small to see, nor under the user's hands.
+            let current = params.grid_offset.load(Ordering::Relaxed);
+            if (delay - current).abs() > 1.5 && self.view.is_idle() {
+                params.grid_offset.store((delay * 10.0).round() / 10.0, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Option/Alt + scroll over the waveform.
+    fn adjust_gain(&mut self, ctx: &Context, params: &RollingSamplerCloneParams, scroll: f32) {
+        const POINTS_PER_DB: f32 = 8.0;
+        self.gain_scroll += scroll;
+        let steps = (self.gain_scroll / POINTS_PER_DB).trunc();
+        if steps == 0.0 {
+            return;
+        }
+        self.gain_scroll -= steps * POINTS_PER_DB;
+        let max = MAX_WAVEFORM_GAIN as f32;
+        let gain = (params.waveform_gain.load(Ordering::Relaxed) as f32 + steps).clamp(-max, max) as i8;
+        params.waveform_gain.store(gain, Ordering::Relaxed);
+        self.toasts.show_live(ctx, format!("Waveform gain {}", format_gain(gain)));
+    }
+
     /// The host's bars and beats, in beats mode.
     fn grid(&self, params: &RollingSamplerCloneParams) -> Option<Grid> {
         if params.buffer_size.unit.load() != BufferSizeUnit::Beats {
@@ -288,7 +343,8 @@ impl EditorState {
         let recorder = self.recorder.as_ref()?;
         let tempo = self.shared.tempo_info();
         Some(Grid {
-            origin: self.shared.bar_origin(),
+            origin: self.shared.bar_origin()
+                + params.grid_offset.load(Ordering::Relaxed) as f64 / 1000.0 * recorder.sample_rate() as f64,
             frames_per_quarter: recorder.sample_rate() as f64 * 60.0 / tempo.tempo,
             numerator: tempo.time_sig.0,
             denominator: tempo.time_sig.1,
@@ -367,7 +423,7 @@ impl EditorState {
 
         let title = painter.layout_no_wrap("Rolling Sampler Clone".to_owned(), font(16.0), pal.text);
         let buffer_label = painter.layout_no_wrap("Buffer Size".to_owned(), font(13.0), pal.text);
-        let reset_label = painter.layout_no_wrap("Reset on Play".to_owned(), font(13.0), pal.text);
+        let play_label = painter.layout_no_wrap("Clear on Play".to_owned(), font(13.0), pal.text);
         let clear_width = painter.layout_no_wrap("Clear".to_owned(), font(13.0), pal.text).size().x + 20.0;
 
         let value_text = self.value_text(params);
@@ -381,7 +437,7 @@ impl EditorState {
 
         let gear = Rect::from_center_size(pos2(bar.right() - pad - gear_size / 2.0, cy), Vec2::splat(gear_size));
         let controls = buffer_label.size().x + label_gap + value_width + unit_width + gap
-            + reset_label.size().x + label_gap + check_size + gap + clear_width;
+            + play_label.size().x + label_gap + check_size + gap + clear_width;
         let start = FOLD_X + FOLD_WIDTH / 2.0 + 10.0;
         let show_title = start + title.size().x + gap + controls <= gear.left() - 12.0;
 
@@ -403,28 +459,28 @@ impl EditorState {
         self.value_field(ui, value, params, pal, value_text);
         self.unit_field(ui, unit, params, pal);
 
-        let size = reset_label.size();
-        let label = Rect::from_min_size(pos2(x, cy - size.y / 2.0), size);
-        painter.galley(label.min, reset_label, pal.text);
-        x += size.x + label_gap;
-        let label_response = ui
-            .interact(label, Id::new("reset-on-play-label"), Sense::click())
-            .on_hover_text("Clear the buffer every time the transport starts playing");
-        let mut reset_on_play = params.clear_on_play.load(Ordering::Relaxed);
-        if label_response.clicked() {
-            reset_on_play = !reset_on_play;
-        }
-        let check = Rect::from_center_size(pos2(x + check_size / 2.0, cy), Vec2::splat(check_size));
-        widgets::checkbox(ui, check, Id::new("reset-on-play"), &mut reset_on_play, label_response.hovered(), pal)
-            .on_hover_text("Clear the buffer every time the transport starts playing");
-        params.clear_on_play.store(reset_on_play, Ordering::Relaxed);
-        x += check_size + gap;
-
         let clear = Rect::from_min_size(pos2(x, cy - FIELD_HEIGHT / 2.0), vec2(clear_width, FIELD_HEIGHT));
         let clear_tip = format!("Forget everything recorded so far ({})", chord(KEYS.command, KEYS.backspace));
         if widgets::text_button(ui, clear, Id::new("clear-buffer"), "Clear", pal).on_hover_text(clear_tip).clicked() {
             self.clear_buffer(ui.ctx());
         }
+        x += clear_width + gap;
+
+        let size = play_label.size();
+        let label = Rect::from_min_size(pos2(x, cy - size.y / 2.0), size);
+        painter.galley(label.min, play_label, pal.text);
+        x += size.x + label_gap;
+        let label_response = ui
+            .interact(label, Id::new("clear-on-play-label"), Sense::click())
+            .on_hover_text("Clear the buffer every time the transport starts playing");
+        let mut clear_on_play = params.clear_on_play.load(Ordering::Relaxed);
+        if label_response.clicked() {
+            clear_on_play = !clear_on_play;
+        }
+        let check = Rect::from_center_size(pos2(x + check_size / 2.0, cy), Vec2::splat(check_size));
+        widgets::checkbox(ui, check, Id::new("clear-on-play"), &mut clear_on_play, label_response.hovered(), pal)
+            .on_hover_text("Clear the buffer every time the transport starts playing");
+        params.clear_on_play.store(clear_on_play, Ordering::Relaxed);
 
         if widgets::gear_button(ui, gear, Id::new("settings"), self.settings_open, pal).clicked() {
             self.settings_open = !self.settings_open;
@@ -497,12 +553,12 @@ impl EditorState {
                 for _ in 0..notches.unsigned_abs() {
                     seconds = step_seconds(seconds, notches.signum() as f32);
                 }
-                if response.double_clicked() {
+                if response.clicked() {
                     self.seconds_edit = Some(trim_number(seconds));
                     self.focus_seconds_edit = true;
                 }
                 buffer_size.seconds.store(seconds, Ordering::Relaxed);
-                response.on_hover_text("Drag or scroll to change, double-click to type");
+                response.on_hover_text("Drag or scroll to change, click to type");
             }
             BufferSizeUnit::Beats => {
                 let current = buffer_size.notes.load();
@@ -580,6 +636,11 @@ impl EditorState {
         if self.focus_seconds_edit {
             response.request_focus();
             self.focus_seconds_edit = false;
+            // Typing replaces the old value.
+            let mut state = TextEdit::load_state(ui.ctx(), response.id).unwrap_or_default();
+            let all = CCursorRange::two(CCursor::new(0), CCursor::new(text.chars().count()));
+            state.cursor.set_char_range(Some(all));
+            state.store(ui.ctx(), response.id);
         }
         let (enter, escape) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape)));
         if response.lost_focus() || enter || escape {
@@ -678,8 +739,8 @@ impl EditorState {
     }
 
     fn settings_popup(&mut self, ctx: &Context, gear: Rect, params: &RollingSamplerCloneParams, pal: &Palette) {
-        const COLUMN: f32 = 186.0;
-        const GUTTER: f32 = 24.0;
+        const COLUMN: f32 = 170.0;
+        const GUTTER: f32 = 22.0;
         const ROW: f32 = 29.0;
 
         let id = Id::new("settings-popup");
@@ -687,8 +748,8 @@ impl EditorState {
         if t <= 0.0 {
             return;
         }
-        // Three rows in two columns, then the clips folder across both.
-        let size = vec2(2.0 * COLUMN + GUTTER + 24.0, 4.0 * ROW + 20.0);
+        // Three rows in three columns, then the clips folder across all of them.
+        let size = vec2(3.0 * COLUMN + 2.0 * GUTTER + 24.0, 4.0 * ROW + 20.0);
         let position = pos2(gear.right() + 4.0 - size.x, gear.bottom() + 10.0 - (1.0 - t) * 6.0);
         let origin = pos2(gear.center().x, gear.bottom());
         let clips_dir = self.clips_dir();
@@ -705,15 +766,17 @@ impl EditorState {
                 )
             };
             let painter = ui.painter().clone();
-            let divider_x = rect.left() + 12.0 + COLUMN + GUTTER / 2.0;
             let folder_row = Rect::from_min_size(
                 pos2(rect.left() + 12.0, cell(0, 3).top() + 6.0),
                 vec2(rect.width() - 24.0, 28.0),
             );
-            painter.line_segment(
-                [pos2(divider_x, rect.top() + 10.0), pos2(divider_x, folder_row.top() - 10.0)],
-                egui::Stroke::new(1.0f32, pal.popup_border),
-            );
+            for column in 1..3 {
+                let x = cell(column, 0).left() - GUTTER / 2.0;
+                painter.line_segment(
+                    [pos2(x, rect.top() + 10.0), pos2(x, folder_row.top() - 10.0)],
+                    egui::Stroke::new(1.0f32, pal.popup_border),
+                );
+            }
             painter.line_segment(
                 [pos2(rect.left() + 12.0, folder_row.top() - 4.0), pos2(rect.right() - 12.0, folder_row.top() - 4.0)],
                 egui::Stroke::new(1.0f32, pal.popup_border),
@@ -731,22 +794,27 @@ impl EditorState {
             }
 
             let mut show_hints = prefs.show_hints();
-            check_row(ui, cell(0, 1), "show-hints", "Show hints", "Show instructions while hovering the waveform", &mut show_hints, true, pal);
+            check_row(ui, cell(1, 0), "show-hints", "Show hints", "Show instructions while hovering the waveform", &mut show_hints, true, pal);
             prefs.set_show_hints(show_hints);
             let mut trim = params.trim_silence.load(Ordering::Relaxed);
-            check_row(ui, cell(1, 0), "trim-silence", "Trim silence", "Cut leading and trailing silence from dragged and copied clips", &mut trim, true, pal);
+            check_row(ui, cell(1, 1), "trim-silence", "Trim silence", "Cut leading and trailing silence from dragged and copied clips", &mut trim, true, pal);
             params.trim_silence.store(trim, Ordering::Relaxed);
+            let mut pause = params.pause_when_silent.load(Ordering::Relaxed);
+            check_row(ui, cell(1, 2), "pause-when-silent", "Pause when silent", "Stop recording after 2 seconds of silence (sooner for short buffers), so it doesn't replace what you've recorded", &mut pause, true, pal);
+            params.pause_when_silent.store(pause, Ordering::Relaxed);
             let snap_tip = if in_beats {
                 format!("Snap selections to the beat grid. Hold {} to select freely", KEYS.command)
             } else {
                 "The beat grid shows when the buffer size is in beats".to_owned()
             };
             let mut snap = params.snap_to_grid.load(Ordering::Relaxed);
-            check_row(ui, cell(1, 1), "snap-to-grid", "Snap to grid", &snap_tip, &mut snap, in_beats, pal);
+            check_row(ui, cell(2, 0), "snap-to-grid", "Snap to grid", &snap_tip, &mut snap, in_beats, pal);
             params.snap_to_grid.store(snap, Ordering::Relaxed);
 
-            smoothing_row(ui, cell(0, 2), params, pal);
-            if link_row(ui, cell(1, 2), "clips-folder", "Show clips folder", None, "Open the folder clips are saved in", pal) {
+            smoothing_row(ui, cell(0, 1), params, pal);
+            gain_row(ui, cell(0, 2), params, pal);
+            grid_offset_row(ui, cell(2, 1), params, in_beats, pal);
+            if link_row(ui, cell(2, 2), "clips-folder", "Show clips folder", None, "Open the folder clips are saved in", pal) {
                 let _ = std::fs::create_dir_all(&clips_dir);
                 ui.ctx().open_url(egui::OpenUrl::new_tab(clips_dir.display().to_string()));
             }
@@ -891,7 +959,7 @@ impl EditorState {
             }
         };
         let smoothing = params.smoothing.load(Ordering::Relaxed).min(100) as f32 / 100.0;
-        let preview = DragPreview::render(&clip, ctx.pixels_per_point(), smoothing, to_rgba(pal.accent), to_rgba(pal.on_accent));
+        let preview = DragPreview::render(&clip, ctx.pixels_per_point(), smoothing, waveform_gain(params), to_rgba(pal.accent), to_rgba(pal.on_accent));
         match platform::start_file_drag(&self.shared.parent_window, &path, Some(&preview), &self.drag) {
             Ok(()) => {}
             Err(PlatformError::ButtonReleased) => self.view.cancel_gesture(),
@@ -1140,6 +1208,63 @@ fn smoothing_row(ui: &mut Ui, row: Rect, params: &RollingSamplerCloneParams, pal
     if changed {
         params.smoothing.store((amount * 100.0).round() as u8, Ordering::Relaxed);
     }
+}
+
+/// The factor the waveform is drawn larger by.
+fn waveform_gain(params: &RollingSamplerCloneParams) -> f32 {
+    10f32.powf(params.waveform_gain.load(Ordering::Relaxed) as f32 / 20.0)
+}
+
+fn format_gain(db: i8) -> String {
+    if db == 0 { "0 dB".to_owned() } else { format!("{db:+} dB") }
+}
+
+/// How much larger or smaller the waveform is drawn.
+fn gain_row(ui: &mut Ui, row: Rect, params: &RollingSamplerCloneParams, pal: &Palette) {
+    let tip = format!(
+        "How large the waveform is drawn. The audio itself doesn't change. Double-click to reset, or use {} over the waveform",
+        chord(KEYS.alt, "scroll"),
+    );
+    let id = Id::new("waveform-gain");
+    ui.painter().text(row.left_center(), Align2::LEFT_CENTER, "Gain", font(13.0), pal.text);
+    let label = Rect::from_min_size(row.min, vec2(row.width() - 110.0, row.height()));
+    ui.interact(label, id.with("label"), Sense::hover()).on_hover_text(&tip);
+
+    let slider = Rect::from_min_size(pos2(row.right() - 104.0, row.center().y - 10.0), vec2(104.0, 20.0));
+    let db = params.waveform_gain.load(Ordering::Relaxed);
+    let range = MAX_WAVEFORM_GAIN as f32;
+    let mut amount = (db as f32 / range + 1.0) / 2.0;
+    let text = format_gain(db);
+    let (response, changed) = widgets::slider(ui, slider, id, &mut amount, 0.5, &text, pal);
+    response.on_hover_text(&tip);
+    if changed {
+        params.waveform_gain.store(((amount * 2.0 - 1.0) * range).round() as i8, Ordering::Relaxed);
+    }
+}
+
+/// Lines the beat grid up with audio that arrives late.
+fn grid_offset_row(ui: &mut Ui, row: Rect, params: &RollingSamplerCloneParams, enabled: bool, pal: &Palette) {
+    const TIP: &str = "Latency from other plugins makes audio arrive later than the song position your DAW \
+        reports. Auto measures it from the beat of what you play. Drag to set it yourself (Shift for fine \
+        steps), double-click to go back to Auto";
+    let id = Id::new("grid-offset");
+    let color = if enabled { pal.text } else { pal.text_dim };
+    ui.painter().text(row.left_center(), Align2::LEFT_CENTER, "Grid offset", font(13.0), color);
+    let label = Rect::from_min_size(row.min, vec2(row.width() - 96.0, row.height()));
+    ui.interact(label, id.with("label"), Sense::hover()).on_hover_text(TIP);
+
+    let field = Rect::from_min_size(pos2(row.right() - 90.0, row.center().y - 10.0), vec2(90.0, 20.0));
+    let mut offset = params.grid_offset.load(Ordering::Relaxed);
+    let auto = params.grid_offset_auto.load(Ordering::Relaxed);
+    let text = if auto { format!("Auto: {offset:.0} ms") } else { format!("{offset:.1} ms") };
+    let (response, changed) = widgets::drag_number(ui, field, id, &mut offset, GRID_OFFSET_RANGE, 1.0, 0.5, &text, pal);
+    if response.double_clicked() {
+        params.grid_offset_auto.store(true, Ordering::Relaxed);
+    } else if changed {
+        params.grid_offset_auto.store(false, Ordering::Relaxed);
+        params.grid_offset.store((offset * 10.0).round() / 10.0, Ordering::Relaxed);
+    }
+    response.on_hover_text(TIP);
 }
 
 /// A settings row that acts like a link, with an optional shortcut on the right. Returns whether

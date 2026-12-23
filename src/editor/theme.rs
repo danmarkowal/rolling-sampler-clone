@@ -29,6 +29,9 @@ pub(crate) struct Palette {
     pub on_accent: Color32,
     pub check: Color32,
     pub wave: Color32,
+    /// The waveform inside the selection. It has to stand out from `wave`, since a loud waveform
+    /// covers most of the selection's fill.
+    pub wave_selected: Color32,
     pub selection: Color32,
     pub popup: Color32,
     pub popup_border: Color32,
@@ -49,6 +52,7 @@ pub(crate) const DARK: Palette = Palette {
     on_accent: Color32::from_rgb(240, 244, 248),
     check: Color32::from_rgb(24, 24, 24),
     wave: Color32::from_rgb(85, 171, 255),
+    wave_selected: Color32::from_rgb(216, 233, 250),
     selection: Color32::from_rgb(90, 90, 90),
     popup: Color32::from_rgb(40, 40, 40),
     popup_border: Color32::from_rgb(60, 60, 60),
@@ -69,6 +73,7 @@ pub(crate) const LIGHT: Palette = Palette {
     on_accent: Color32::from_rgb(30, 30, 30),
     check: Color32::from_rgb(31, 31, 31),
     wave: Color32::from_rgb(46, 128, 212),
+    wave_selected: Color32::from_rgb(16, 48, 88),
     selection: Color32::from_rgb(181, 181, 181),
     popup: Color32::from_rgb(250, 250, 250),
     popup_border: Color32::from_rgb(205, 205, 205),
@@ -103,6 +108,7 @@ impl Palette {
             on_accent: lerp_color(a.on_accent, b.on_accent, t),
             check: lerp_color(a.check, b.check, t),
             wave: lerp_color(a.wave, b.wave, t),
+            wave_selected: lerp_color(a.wave_selected, b.wave_selected, t),
             selection: lerp_color(a.selection, b.selection, t),
             popup: lerp_color(a.popup, b.popup, t),
             popup_border: lerp_color(a.popup_border, b.popup_border, t),

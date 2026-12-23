@@ -2,11 +2,12 @@
 //!
 //! See [`crate::timeline`] for how the recording maps onto the panel. In short: the view never
 //! scrolls on its own. A write cursor sweeps across it, overwriting the oldest audio. Holding
-//! Option/Alt (or the middle mouse button) and dragging, or scrolling sideways, turns the view.
+//! Option/Alt (or the middle mouse button) and dragging, or scrolling sideways, turns the view. Option/Alt and
+//! scrolling makes the waveform larger or smaller.
 //!
 //! A drag selects the audio between where it starts and where it ends, replacing the selection.
 //! A selection itself is split in two: dragging its top half selects again, dragging its bottom
-//! half drags the audio out into the DAW. Shift extends or shortens the selection instead.
+//! half drags the audio out into the DAW. With Shift held, dragging anywhere selects again.
 //!
 //! In beats mode a grid shows the song's bars and beats, and selections snap to it. The grid
 //! stays put on the panel: when the song position jumps (the transport starting, a loop), the
@@ -78,6 +79,8 @@ enum Hit {
 pub(crate) enum ViewEvent {
     /// The user started dragging the selection out of the plugin.
     StartDragOut,
+    /// The user scrolled this far, in points, to make the waveform larger or smaller.
+    AdjustGain(f32),
 }
 
 /// The host's beat grid, mapped onto the recording.
@@ -210,6 +213,10 @@ pub(crate) struct ViewOptions {
     pub hints: bool,
     /// How much the waveform is smoothed, from 0 to 1.
     pub smoothing: f32,
+    /// How much larger the waveform is drawn, as a factor.
+    pub gain: f32,
+    /// The recording is paused because there's no sound.
+    pub paused: bool,
 }
 
 pub(crate) struct WaveformView {
@@ -317,6 +324,10 @@ impl WaveformView {
         self.ignore_press = true;
     }
 
+    pub fn is_idle(&self) -> bool {
+        self.gesture == Gesture::Idle
+    }
+
     pub fn is_dragging_out(&self) -> bool {
         self.gesture == Gesture::DragOut
     }
@@ -324,6 +335,20 @@ impl WaveformView {
     #[cfg(test)]
     pub fn selection_for_tests(&self) -> Option<Selection> {
         self.selection
+    }
+
+    /// How many columns each onset is drawn from the nearest line `beat` frames apart.
+    #[cfg(test)]
+    pub fn onset_errors_for_tests(&self, beat: i64) -> Vec<f64> {
+        let origin = self.grid.expect("beats mode").origin;
+        let frames_per_column = self.timeline.len as f64 / self.columns.len() as f64;
+        (1..self.columns.len())
+            .filter(|&c| self.columns[c].peak() > 0.4 && self.columns[c - 1].peak() < 0.4)
+            .map(|c| {
+                let from_line = self.timeline.column(c, self.columns.len()).0 as f64 - origin;
+                (from_line - (from_line / beat as f64).round() * beat as f64) / frames_per_column
+            })
+            .collect()
     }
 
     fn reset(&mut self) {
@@ -367,7 +392,7 @@ impl WaveformView {
         self.grid = options.grid.filter(Grid::is_usable);
         self.follow_song();
 
-        // After a reset (e.g. Reset on Play), the sweep restarts at the left edge. In beats mode it
+        // After a reset (e.g. Clear on Play), the sweep restarts at the left edge. In beats mode it
         // restarts wherever the song position puts it, with the song's first bar on the left edge.
         if valid_from > self.last_valid_from {
             let anchor = self.grid.map_or(valid_from as i64, |grid| self.song_aligned_anchor(grid));
@@ -393,7 +418,11 @@ impl WaveformView {
         let hovered_hit = response
             .hover_pos()
             .filter(|_| self.gesture == Gesture::Idle)
-            .map(|p| self.hit_test(p, rect));
+            .map(|p| match self.hit_test(p, rect) {
+                // Shift ignores the half that drags out.
+                Hit::Resample if platform::live_modifiers(ctx.input(|i| i.modifiers)).shift => Hit::Reselect,
+                hit => hit,
+            });
         self.paint(ui, &response, rect, pal, now, hovered_hit, write_pos == valid_from, options);
         event
     }
@@ -527,16 +556,6 @@ impl WaveformView {
             .unwrap_or(phase)
     }
 
-    /// For extending or shortening the selection towards `phase`: the edge that stays put, as a
-    /// phase within one buffer length of `phase`.
-    fn fixed_edge(&self, selection: Selection, phase: i64) -> i64 {
-        let len = self.timeline.len;
-        let middle = selection.start + selection.len / 2;
-        let start = selection.start + (phase - middle + len / 2).div_euclid(len) * len;
-        let end = start + selection.len;
-        if (phase - start).abs() < (phase - end).abs() { end } else { start }
-    }
-
     fn handle_input(
         &mut self,
         ui: &Ui,
@@ -573,11 +592,7 @@ impl WaveformView {
                 Gesture::Panning
             } else if !response.dragged_by(PointerButton::Primary) {
                 Gesture::Ignored
-            } else if let (true, Some(selection)) = (modifiers.shift, self.selection) {
-                Gesture::Selecting {
-                    origin: self.fixed_edge(selection, raw_phase(self, origin.x)),
-                }
-            } else if self.hit_test(origin, rect) == Hit::Resample {
+            } else if !modifiers.shift && self.hit_test(origin, rect) == Hit::Resample {
                 event = Some(ViewEvent::StartDragOut);
                 Gesture::DragOut
             } else {
@@ -617,20 +632,9 @@ impl WaveformView {
             && !ignore
             && let Some(pointer) = pointer
         {
-            match (modifiers.shift, self.selection) {
-                (true, Some(selection)) => {
-                    let fixed = self.fixed_edge(selection, raw_phase(self, pointer.x));
-                    let current = phase_at(self, pointer.x).clamp(fixed - len, fixed + len);
-                    if let Some(extended) = Selection::between(fixed, current) {
-                        self.selection = Some(extended);
-                    }
-                }
-                // Like a click in an empty spot, a click in the top half deselects.
-                _ => {
-                    if self.hit_test(pointer, rect) != Hit::Resample {
-                        self.clear_selection(now);
-                    }
-                }
+            // Like a click in an empty spot, a click in the top half deselects.
+            if modifiers.shift || self.hit_test(pointer, rect) != Hit::Resample {
+                self.clear_selection(now);
             }
         }
         if response.double_clicked()
@@ -650,8 +654,13 @@ impl WaveformView {
             ctx.request_repaint();
         }
 
-        // Scrolling sideways (or Shift + scroll) turns the view too.
-        if response.hovered() && matches!(self.gesture, Gesture::Idle) {
+        // Option/Alt + scroll changes the gain. Scrolling sideways (or Shift + scroll) turns the
+        // view too.
+        if response.hovered() && modifiers.alt {
+            if scroll.y != 0.0 && event.is_none() {
+                event = Some(ViewEvent::AdjustGain(scroll.y));
+            }
+        } else if response.hovered() && matches!(self.gesture, Gesture::Idle) {
             let dx = scroll.x + if modifiers.shift { scroll.y } else { 0.0 };
             if dx != 0.0 {
                 self.pan_velocity = 0.0;
@@ -667,7 +676,7 @@ impl WaveformView {
             Gesture::Idle => response.hover_pos().map(|p| {
                 if modifiers.alt {
                     CursorIcon::ResizeHorizontal
-                } else if modifiers.shift && self.selection.is_some() {
+                } else if modifiers.shift {
                     CursorIcon::Text
                 } else {
                     match self.hit_test(p, rect) {
@@ -947,14 +956,6 @@ impl WaveformView {
         if let Some(selection) = self.selection {
             let fill = lerp_color(pal.selection, pal.accent, flash * 0.65).gamma_multiply(appear.max(0.35));
             self.paint_selection_fill(&painter, rect, selection, fill, shake, None);
-            if reselect_on > 0.0 {
-                let tint = pal.text.gamma_multiply(0.07 * reselect_on);
-                self.paint_selection_fill(&painter, rect, selection, tint, shake, Some(true));
-            }
-            if resample_on > 0.0 {
-                let tint = pal.accent.gamma_multiply(0.28 * resample_on);
-                self.paint_selection_fill(&painter, rect, selection, tint, shake, Some(false));
-            }
         }
 
         // Beat grid.
@@ -991,7 +992,7 @@ impl WaveformView {
         // Four vertices across: a feathered edge above, the body, a feathered edge below.
         let add_point = |mesh: &mut Mesh, x: f32, level: f32, joined: bool| {
             let (top, bottom) = panel_span(rect, x);
-            let half = (level.min(1.0) * amplitude)
+            let half = ((level * options.gain).min(1.0) * amplitude)
                 .max(min_half)
                 .min(center_y - top - feather)
                 .min(bottom - center_y - feather);
@@ -1018,10 +1019,35 @@ impl WaveformView {
             let right = rect.left() + (last + 1) as f32 * column_width;
             add_point(&mut mesh, right, self.envelope[last], true);
         }
+        // The selected part again on top in its own colour, so the selection stands out even when
+        // the waveform covers its fill.
+        let selected_wave = self.selection.map(|_| {
+            let color = lerp_color(pal.wave, pal.wave_selected, appear);
+            let mut selected = mesh.clone();
+            for vertex in selected.vertices.iter_mut().filter(|vertex| vertex.color == pal.wave) {
+                vertex.color = color;
+            }
+            Arc::new(selected)
+        });
         painter.add(Shape::mesh(mesh));
 
         if let Some(selection) = self.selection {
             let (spans, count) = self.spans(selection, rect);
+            for &(x0, x1) in &spans[..count] {
+                let span = Rect::from_x_y_ranges((x0 + shake)..=(x1 + shake), rect.y_range());
+                if let Some(wave) = &selected_wave {
+                    painter.with_clip_rect(span.intersect(painter.clip_rect())).add(Shape::Mesh(wave.clone()));
+                }
+            }
+            // The half under the pointer.
+            if reselect_on > 0.0 {
+                let tint = pal.text.gamma_multiply(0.07 * reselect_on);
+                self.paint_selection_fill(&painter, rect, selection, tint, shake, Some(true));
+            }
+            if resample_on > 0.0 {
+                let tint = pal.accent.gamma_multiply(0.28 * resample_on);
+                self.paint_selection_fill(&painter, rect, selection, tint, shake, Some(false));
+            }
 
             // Length of the selection, in its top-left corner. In beats mode, also in bars.
             let seconds = format_duration(selection.len as f64 / self.sample_rate as f64);
@@ -1032,7 +1058,10 @@ impl WaveformView {
             let galley = painter.layout_no_wrap(text, font(11.0), pal.text);
             let (x0, x1) = spans[0];
             if x1 - x0 > galley.size().x + 12.0 {
-                painter.galley(pos2(x0 + 6.0 + shake, rect.top() + 5.0), galley, pal.text.gamma_multiply(0.75 * appear));
+                let pos = pos2(x0 + 6.0 + shake, rect.top() + 6.0);
+                let pill = Rect::from_min_size(pos, galley.size()).expand2(vec2(4.0, 2.0));
+                painter.rect_filled(pill, 3.0, pal.panel.gamma_multiply(0.8 * appear));
+                painter.galley(pos, galley, pal.text.gamma_multiply(0.9 * appear));
             }
 
             // What each half does, while the selection is hovered.
@@ -1055,7 +1084,7 @@ impl WaveformView {
                     (pos2(x, center_y + quarter - lift), resample_alpha, true),
                 ] {
                     let backdrop = Rect::from_center_size(center, vec2(26.0, 22.0));
-                    painter.rect_filled(backdrop, 4.0, pal.panel.gamma_multiply(0.8 * alpha));
+                    painter.rect_filled(backdrop, 4.0, pal.panel.gamma_multiply(0.85 * icons_on));
                     if resample {
                         let color = lerp_color(pal.text, pal.accent, resample_on);
                         paint_drag_out_icon(&painter, center, color.gamma_multiply(alpha));
@@ -1086,6 +1115,11 @@ impl WaveformView {
             painter.text(rect.center() - vec2(0.0, 16.0), Align2::CENTER_CENTER, "Waiting for audio…", font(12.0), pal.text_dim);
         }
 
+        let paused = ctx.animate_bool_with_time(id.with("paused"), options.paused && !empty, 0.2);
+        if paused > 0.0 {
+            paint_paused(&painter, rect, pal, paused);
+        }
+
         self.paint_hint(ui, response, rect, pal, now, hovered_hit, options);
     }
 
@@ -1107,20 +1141,16 @@ impl WaveformView {
             (Gesture::Selecting { .. }, _) if options.snap && self.grid.is_some() => {
                 vec!["Snapping to the grid".to_owned(), format!("Hold {} to select freely", KEYS.command)]
             }
-            (Gesture::Idle, Some(Hit::Reselect)) => vec![
-                "Drag to select again".to_owned(),
-                format!("{} to adjust this selection", chord(KEYS.shift, "drag")),
-            ],
+            (Gesture::Idle, Some(Hit::Reselect)) => vec!["Drag to select again".to_owned()],
             (Gesture::Idle, Some(Hit::Resample)) => vec![
                 "Drag into your DAW to resample".to_owned(),
                 format!("{} to copy", chord(KEYS.command, "C")),
+                format!("{} to select again", chord(KEYS.shift, "drag")),
             ],
             (Gesture::Idle, Some(Hit::Outside)) => {
                 let mut segments = vec!["Drag to select".to_owned(), "Double-click a sound".to_owned()];
-                if self.selection.is_some() {
-                    segments.push(format!("{} to extend", chord(KEYS.shift, "click")));
-                }
                 segments.push(format!("{} to pan", chord(KEYS.alt, "drag")));
+                segments.push(format!("{} for gain", chord(KEYS.alt, "scroll")));
                 segments.push(format!("{} clears the buffer", chord(KEYS.command, KEYS.backspace)));
                 segments
             }
@@ -1205,6 +1235,20 @@ fn paint_hint_pill(painter: &Painter, rect: Rect, galley: Arc<nih_plug_egui::egu
     let pill = Rect::from_min_size(text_pos, galley.size()).expand2(vec2(6.0, 3.0));
     painter.rect_filled(pill, 3.0, pal.panel.gamma_multiply(0.85 * alpha));
     painter.galley(text_pos, galley, pal.text.gamma_multiply(0.7 * alpha));
+}
+
+/// Says that the recording is paused, in the top-right corner.
+fn paint_paused(painter: &Painter, rect: Rect, pal: &Palette, alpha: f32) {
+    let galley = painter.layout_no_wrap("Paused until there's sound".to_owned(), font(11.0), pal.text);
+    let text_pos = pos2(rect.right() - 14.0 - galley.size().x, rect.top() + 7.0);
+    let icon = Rect::from_min_size(pos2(text_pos.x - 12.0, text_pos.y + galley.size().y / 2.0 - 4.0), vec2(7.0, 8.0));
+    let pill = Rect::from_min_max(icon.min, text_pos + galley.size()).expand2(vec2(6.0, 4.0));
+    painter.rect_filled(pill, 3.0, pal.panel.gamma_multiply(0.85 * alpha));
+    for x in [icon.left(), icon.right() - 2.5] {
+        let bar = Rect::from_min_size(pos2(x, icon.top()), vec2(2.5, icon.height()));
+        painter.rect_filled(bar, 0.0, pal.warning.gamma_multiply(alpha));
+    }
+    painter.galley(text_pos, galley, pal.text.gamma_multiply(0.85 * alpha));
 }
 
 /// An arrow rising out of a tray: drag this out.
@@ -1485,6 +1529,8 @@ mod tests {
             snap: true,
             hints: false,
             smoothing: 0.4,
+            gain: 1.0,
+            paused: false,
         };
         let frame = 1.0 / 60.0;
         view.pan(3_500.0, 0.0);
@@ -1531,20 +1577,6 @@ mod tests {
         let six_eight = Grid { numerator: 6, denominator: 8, ..grid };
         assert_eq!(six_eight.format_length(72_000).as_deref(), Some("1.0.0"));
         assert_eq!(six_eight.format_length(12_000 + 6_000).as_deref(), Some("0.1.1"));
-    }
-
-    #[test]
-    fn shift_keeps_the_far_edge() {
-        let (mut view, _) = view_with(&[]);
-        let selection = Selection { start: 20_000, len: 30_000 };
-        view.selection = Some(selection);
-        // Near the end: the start stays.
-        assert_eq!(view.fixed_edge(selection, 45_000), 20_000);
-        // Near the start: the end stays.
-        assert_eq!(view.fixed_edge(selection, 22_000), 50_000);
-        // A selection stored one lap away still extends from the right place.
-        let shifted = Selection { start: 120_000, len: 30_000 };
-        assert_eq!(view.fixed_edge(shifted, 45_000), 20_000);
     }
 
     #[test]

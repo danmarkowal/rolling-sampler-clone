@@ -338,6 +338,17 @@ impl RecorderWriter {
         }
     }
 
+    /// Appends `frames` frames of silence. Real-time safe.
+    pub fn write_silence(&mut self, mut frames: u64) {
+        static SILENCE: [f32; MAX_CHUNK] = [0.0; MAX_CHUNK];
+        while frames > 0 {
+            let len = frames.min(MAX_CHUNK as u64);
+            // The channels that aren't given are recorded as silence too.
+            self.write(&[&SILENCE[..len as usize]]);
+            frames -= len;
+        }
+    }
+
     /// Clears the recording. Real-time safe.
     pub fn clear(&self) {
         self.recorder.clear();
@@ -442,8 +453,9 @@ mod tests {
             }
             writer.clear();
             writer.write(&slices);
+            writer.write_silence(5_000);
         });
-        assert_eq!(recorder.committed(), 21 * 10_000);
+        assert_eq!(recorder.committed(), 21 * 10_000 + 5_000);
         assert_eq!(recorder.valid_from(), 20 * 10_000);
     }
 }

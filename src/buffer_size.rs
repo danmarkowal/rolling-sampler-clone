@@ -39,7 +39,10 @@ impl BufferSizeUnit {
 /// Fractions (`Note(n, d)` with `d > 1`) are note lengths relative to a whole note, so `1/4` is a
 /// quarter note regardless of the time signature. Whole numbers (`d == 1`) count bars in the
 /// host's time signature, so `Note(1, 1)` is three quarter notes long in 3/4.
+///
+/// Aligned like a `u64` so that an `AtomicCell` of it is lock-free: the audio thread reads it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[repr(align(8))]
 pub(crate) struct Note(pub u32, pub u32);
 
 impl Note {
@@ -155,6 +158,12 @@ mod tests {
             seconds: Arc::new(AtomicF32::new(seconds)),
             notes: Arc::new(AtomicCell::new(note)),
         }
+    }
+
+    #[test]
+    fn the_audio_thread_reads_settings_without_locks() {
+        assert!(AtomicCell::<Note>::is_lock_free());
+        assert!(AtomicCell::<BufferSizeUnit>::is_lock_free());
     }
 
     #[test]

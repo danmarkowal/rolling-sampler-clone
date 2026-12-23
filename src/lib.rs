@@ -1,21 +1,24 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU8, Ordering};
 
 use nih_plug::prelude::*;
 use nih_plug_egui::EguiState;
 
 use crate::recorder::{Recorder, RecorderWriter};
 use crate::shared::SharedState;
+use crate::silence::SilenceGate;
 
 mod buffer_size;
 mod clip;
 mod constants;
 mod editor;
 mod files;
+mod grid_sync;
 mod platform;
 mod preferences;
 mod recorder;
 mod shared;
+mod silence;
 mod timeline;
 mod waveform;
 
@@ -26,6 +29,7 @@ pub struct RollingSamplerClone {
     /// The audio thread's side of the recording. Created in `initialize()`.
     writer: Option<RecorderWriter>,
     was_playing: bool,
+    silence: SilenceGate,
 }
 
 #[derive(Params)]
@@ -53,6 +57,25 @@ pub struct RollingSamplerCloneParams {
     /// How much the drawn waveform is smoothed, in percent (see [`waveform::envelope_reach`]).
     #[persist = "waveform-smoothing"]
     smoothing: Arc<AtomicU8>,
+
+    /// How much larger the waveform is drawn, in dB. The audio itself isn't changed.
+    #[persist = "waveform-gain"]
+    waveform_gain: Arc<AtomicI8>,
+
+    /// Stops recording while the input has been silent for a while (see [`silence`]).
+    #[persist = "pause-when-silent"]
+    pause_when_silent: Arc<AtomicBool>,
+
+    /// How much later than the reported song position the audio arrives, in milliseconds. Hosts
+    /// may not account for the latency of other plugins in the position they report, and there's
+    /// no way to ask them for it.
+    #[persist = "grid-offset"]
+    grid_offset: Arc<AtomicF32>,
+
+    /// Measures the grid offset from the recording (see [`grid_sync`]) instead of leaving it to
+    /// the user. The result goes into `grid_offset`.
+    #[persist = "grid-offset-auto"]
+    grid_offset_auto: Arc<AtomicBool>,
     // The theme, hints, the folded top bar and the clips folder are the user's, not the
     // project's: see [`preferences`].
 }
@@ -66,6 +89,10 @@ impl Default for RollingSamplerCloneParams {
             trim_silence: Arc::new(AtomicBool::new(true)),
             snap_to_grid: Arc::new(AtomicBool::new(true)),
             smoothing: Arc::new(AtomicU8::new(waveform::DEFAULT_SMOOTHING)),
+            waveform_gain: Arc::new(AtomicI8::new(0)),
+            pause_when_silent: Arc::new(AtomicBool::new(false)),
+            grid_offset: Arc::new(AtomicF32::new(0.0)),
+            grid_offset_auto: Arc::new(AtomicBool::new(true)),
         }
     }
 }
@@ -77,6 +104,7 @@ impl Default for RollingSamplerClone {
             shared: Arc::new(SharedState::default()),
             writer: None,
             was_playing: false,
+            silence: SilenceGate::default(),
         }
     }
 }
@@ -159,11 +187,32 @@ impl Plugin for RollingSamplerClone {
             writer.clear();
         }
         self.was_playing = playing;
-        self.shared
-            .publish_song_position(transport, writer.position(), writer.recorder().sample_rate());
 
+        let sample_rate = writer.recorder().sample_rate();
+        let frames = buffer.samples() as u64;
         // The audio passes through untouched; we only listen.
-        writer.write(buffer.as_slice_immutable());
+        let block = buffer.as_slice_immutable();
+        let silent = self.params.pause_when_silent.load(Ordering::Relaxed)
+            && silence::is_silent(block, constants::SILENCE_THRESHOLD);
+        let buffer_frames = self.params.buffer_size.frames(sample_rate, self.shared.tempo_info());
+        let was_paused = self.silence.is_paused();
+        let recording = self
+            .silence
+            .should_record(silent, frames, silence::hold_frames(buffer_frames, sample_rate));
+        self.shared.set_paused(!recording);
+        if !recording {
+            // The song position isn't published either, so the view holds still.
+            return ProcessStatus::KeepAlive;
+        }
+
+        if was_paused && self.params.buffer_size.unit.load() == buffer_size::BufferSizeUnit::Beats {
+            let has_audio = writer.recorder().valid_from() < writer.position();
+            if has_audio {
+                writer.write_silence(self.shared.resume_padding(transport, writer.position(), sample_rate));
+            }
+        }
+        self.shared.publish_song_position(transport, writer.position(), sample_rate);
+        writer.write(block);
 
         // Keep being processed while the input is silent. Hosts that suspend silent plugins would
         // otherwise stop the timeline and squash pauses out of the recording.

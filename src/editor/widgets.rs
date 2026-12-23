@@ -187,6 +187,50 @@ pub(crate) fn slider(
     (response, *value != before)
 }
 
+/// A number that's dragged like a value in Live: `per_point` for every point the pointer moves
+/// right or up, a tenth of that with Shift. Scroll to nudge it by `step`. Returns the response and whether the value changed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn drag_number(
+    ui: &mut Ui,
+    rect: Rect,
+    id: Id,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    step: f32,
+    per_point: f32,
+    text: &str,
+    pal: &Palette,
+) -> (Response, bool) {
+    let response = ui.interact(rect, id, Sense::click_and_drag());
+    let ctx = ui.ctx().clone();
+    let active = response.hovered() || response.dragged();
+    let hover = hover_t(&ctx, id, active);
+    let before = *value;
+    // The unrounded value during a drag, or the scrolling that hasn't made up a step yet.
+    let raw_id = id.with("raw");
+    let (shift, scroll) = ctx.input(|i| (i.modifiers.shift, i.smooth_scroll_delta.y));
+    if response.dragged() {
+        let start = if response.drag_started() { *value } else { ctx.data(|d| d.get_temp(raw_id)).unwrap_or(*value) };
+        let delta = response.drag_delta();
+        let raw = start + (delta.x - delta.y) * per_point * if shift { 0.1 } else { 1.0 };
+        let raw = raw.clamp(*range.start(), *range.end());
+        ctx.data_mut(|d| d.insert_temp(raw_id, raw));
+        *value = raw;
+    } else if response.hovered() {
+        let scrolled = ctx.data(|d| d.get_temp::<f32>(id.with("scroll"))).unwrap_or(0.0) + scroll;
+        let notches = (scrolled / 24.0).trunc();
+        ctx.data_mut(|d| d.insert_temp(id.with("scroll"), scrolled - notches * 24.0));
+        *value = (*value + notches * step).clamp(*range.start(), *range.end());
+    }
+    if active {
+        ctx.set_cursor_icon(CursorIcon::ResizeVertical);
+    }
+    let painter = ui.painter();
+    painter.rect_filled(rect, 0.0, lerp_color(pal.field, pal.field_hover, hover));
+    painter.text(rect.center(), Align2::CENTER_CENTER, text, font(12.0), pal.text);
+    (response, *value != before)
+}
+
 /// The triangle of a fold button: pointing down while the thing it folds is open (`open_t` 1),
 /// right while it's folded away (`open_t` 0).
 pub(crate) fn paint_fold_triangle(painter: &Painter, center: Pos2, size: f32, open_t: f32, color: Color32) {
@@ -293,6 +337,15 @@ impl Toasts {
             tone,
             shown_at: ctx.input(|i| i.time),
         });
+    }
+
+    /// Shows a value while it's being changed: it stays put instead of sliding in every time.
+    pub fn show_live(&mut self, ctx: &Context, text: impl Into<String>) {
+        let was_visible = self.is_visible();
+        self.show(ctx, text, Tone::Info);
+        if was_visible && let Some(toast) = &mut self.current {
+            toast.shown_at -= 0.18;
+        }
     }
 
     pub fn is_visible(&self) -> bool {

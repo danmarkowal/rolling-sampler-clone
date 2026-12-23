@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use nih_plug_egui::egui::{
-    ClippedPrimitive, Color32, Context, Event, Id, ImageData, Key, Modifiers, PointerButton, Pos2,
+    ClippedPrimitive, Color32, Context, Event, Id, ImageData, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2,
     RawInput, Rect, TextureId, ViewportId, epaint::Primitive, pos2, vec2,
 };
 
@@ -374,7 +374,7 @@ fn write_bmp(path: &Path, width: usize, height: usize, pixels: &[[f32; 4]]) -> s
     std::fs::write(path, out)
 }
 
-/// Clearing the buffer while audio is being recorded (the Clear button, or Reset on Play when the
+/// Clearing the buffer while audio is being recorded (the Clear button, or Clear on Play when the
 /// transport starts) leaves the audio from before it in the previous pass. Copying a selection
 /// that reaches past the write cursor into that audio used to panic, taking the host down.
 #[test]
@@ -499,13 +499,12 @@ fn render_previews() {
     let shorter = h.selection().expect("reselected");
     assert!(shorter.len < snapped.len && shorter.start >= snapped.start, "{shorter:?} inside {snapped:?}");
 
-    // Shift-click past the end extends it from its start.
+    // With Shift, dragging the half that would drag out selects again instead.
     h.modifiers = Modifiers::SHIFT;
-    h.click(pos2(right + 40.0, 160.0));
+    h.drag(pos2(left + 8.0, 160.0), pos2(right + 60.0, 160.0), 6);
     h.modifiers = Modifiers::NONE;
-    let extended = h.selection().expect("still selected");
-    assert_eq!(extended.start, shorter.start);
-    assert!(extended.len > snapped.len, "{extended:?}");
+    let replaced = h.selection().expect("still selected");
+    assert!(replaced.start >= shorter.start && replaced.len > shorter.len, "{replaced:?}");
 
     // Cmd+A selects everything recorded; Cmd+Backspace clears the buffer.
     h.key_with(Key::A, Modifiers::COMMAND);
@@ -611,6 +610,120 @@ fn render_previews() {
     h.move_to(pos2(560.0, 30.0));
     h.wait(0.3);
     h.save(&dir.join("8-dark-min-size-double-click.bmp"));
+}
+
+/// A loud waveform with a selection in both themes, the gain, and the paused state.
+#[test]
+#[ignore = "writes preview images; run with --ignored"]
+fn render_loud_previews() {
+    let dir = std::env::var_os("PREVIEW_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("target/preview"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let size = (super::DEFAULT_SIZE.0 as f32, super::DEFAULT_SIZE.1 as f32);
+    for (theme, name) in [(ThemeType::Dark, "dark"), (ThemeType::Light, "light")] {
+        let mut h = Harness::with_audio(size, theme, BufferSizeUnit::Seconds, hot_mix(12.0, 0.45));
+        h.params.waveform_gain.store(12, Ordering::Relaxed);
+        h.wait(0.5);
+        h.drag(pos2(200.0, 60.0), pos2(420.0, 60.0), 6);
+        h.move_to(pos2(600.0, 20.0));
+        h.state.shared.set_paused(true);
+        h.wait(0.5);
+        h.save(&dir.join(format!("30-{name}-loud-selection.bmp")));
+        h.move_to(pos2(310.0, 160.0));
+        h.wait(0.5);
+        h.save(&dir.join(format!("31-{name}-loud-selection-hover.bmp")));
+        let mut h = Harness::with_audio(size, theme, BufferSizeUnit::Beats, hot_mix(12.0, 0.45));
+        h.wait(0.1);
+        h.click(h.rect_of(Id::new("settings")).center());
+        h.wait(0.5);
+        h.save(&dir.join(format!("32-{name}-settings.bmp")));
+    }
+}
+
+/// Clicking the buffer size once edits it, with the old value selected so typing replaces it.
+#[test]
+fn clicking_the_buffer_size_edits_it() {
+    let mut h = Harness::new((720.0, 200.0), ThemeType::Dark, BufferSizeUnit::Seconds, 1.0);
+    h.wait(0.1);
+    let value = h.rect_of(Id::new("buffer-value")).center();
+    h.click(value);
+    h.wait(0.05);
+    h.frame(vec![Event::Text("25".to_owned())]);
+    h.key(Key::Enter);
+    assert_eq!(h.params.buffer_size.seconds.load(Ordering::Relaxed), 25.0);
+    assert!(h.state.seconds_edit.is_none());
+
+    // Dragging still changes it without opening the text field.
+    h.wait(0.5);
+    let value = h.rect_of(Id::new("buffer-value")).center();
+    h.drag(value, value + vec2(60.0, 0.0), 6);
+    assert!(h.params.buffer_size.seconds.load(Ordering::Relaxed) > 25.0);
+    assert!(h.state.seconds_edit.is_none());
+}
+
+/// Hits recorded exactly on the beat are drawn on the grid lines, and the grid offset moves the
+/// lines by exactly the latency it's set to.
+#[test]
+fn hits_on_the_beat_are_drawn_on_the_grid() {
+    for latency in [0usize, 2_400] {
+        // 120 BPM at 48 kHz: a beat is 24000 frames.
+        let mut audio = [vec![0.0f32; 7 * 48_000], vec![0.0f32; 7 * 48_000]];
+        for beat in 1..14 {
+            for channel in &mut audio {
+                let start = beat * 24_000 + latency;
+                channel[start..start + 4_000].fill(0.8);
+            }
+        }
+        let mut h = Harness::with_audio((720.0, 200.0), ThemeType::Dark, BufferSizeUnit::Beats, audio);
+        h.params.smoothing.store(0, Ordering::Relaxed);
+        h.params.grid_offset_auto.store(false, Ordering::Relaxed);
+        h.params.grid_offset.store(latency as f32 / 48.0, Ordering::Relaxed);
+        h.wait(1.0);
+        let errors = h.state.view.onset_errors_for_tests(24_000);
+        assert!(errors.len() >= 12, "{errors:?}");
+        // Within a column (half a point), or two where the summary's buckets don't line up.
+        assert!(errors.iter().all(|error| error.abs() <= 2.0), "latency {latency}: {errors:?}");
+    }
+}
+
+/// With audio arriving late while the transport plays, the grid finds the hits by itself.
+#[test]
+fn the_grid_lines_itself_up_with_late_audio() {
+    let mut h = Harness::with_audio((720.0, 200.0), ThemeType::Dark, BufferSizeUnit::Beats, [Vec::new(), Vec::new()]);
+    h.params.smoothing.store(0, Ordering::Relaxed);
+    // 120 BPM, hits 64.5 ms after every beat.
+    let latency = 3_096;
+    let frame = |position: usize| if position % 24_000 >= latency && position % 24_000 < latency + 4_000 { 0.8 } else { 0.0 };
+    let block = (SAMPLE_RATE as f64 * FRAME) as usize;
+    h.state.shared.set_steady_since_for_tests(0);
+    for index in 0..(7 * 60) {
+        let audio: Vec<f32> = (index * block..(index + 1) * block).map(frame).collect();
+        h.writer.write(&[&audio, &audio]);
+        h.frame(Vec::new());
+    }
+    let offset = h.params.grid_offset.load(Ordering::Relaxed);
+    assert!((offset - 64.5).abs() < 2.0, "found {offset}");
+    h.wait(1.0);
+    let errors = h.state.view.onset_errors_for_tests(24_000);
+    assert!(errors.len() >= 10 && errors.iter().all(|error| error.abs() <= 2.0), "{errors:?}");
+}
+
+#[test]
+fn option_scroll_changes_the_gain() {
+    let mut h = Harness::new((720.0, 200.0), ThemeType::Dark, BufferSizeUnit::Seconds, 2.0);
+    h.move_to(pos2(400.0, 120.0));
+    let mut scroll = |modifiers: Modifiers, y: f32| {
+        h.modifiers = modifiers;
+        h.frame(vec![Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, y), modifiers }]);
+        h.wait(0.5);
+        h.params.waveform_gain.load(Ordering::Relaxed)
+    };
+    assert_eq!(scroll(Modifiers::NONE, 40.0), 0);
+    let louder = scroll(Modifiers::ALT, 40.0);
+    assert!((4..=5).contains(&louder), "{louder}");
+    assert!(scroll(Modifiers::ALT, -80.0) < 0);
+    assert_eq!(scroll(Modifiers::ALT, 2_000.0), 24);
 }
 
 /// The pictures in the README, as BMPs in `PREVIEW_DIR` (default `target/preview`). Convert them
