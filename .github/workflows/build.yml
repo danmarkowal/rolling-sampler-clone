@@ -20,7 +20,9 @@ concurrency:
 jobs:
   macos:
     name: macOS (Apple Silicon and Intel)
-    runs-on: macos-latest
+    # Builds for both kinds of Mac. GitHub's Apple Silicon machines (macos-latest) are often all
+    # taken, and a job that waits 15 minutes for one fails.
+    runs-on: macos-26-intel
     timeout-minutes: 45
     env:
       ZIP: rolling-sampler-clone-macos.zip
