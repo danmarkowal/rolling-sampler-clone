@@ -3,16 +3,19 @@ name: Build
 on:
   push:
     branches: [master]
+    # Nothing in the plugin changes with these.
+    paths-ignore: ["**.md", "docs/**"]
   # Adds a "Run workflow" button to the Actions tab.
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# Only the newest push matters.
+# One at a time, so releases come out in order. A build that has started always finishes; of the
+# ones still waiting, only the newest is kept.
 concurrency:
   group: build-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   macos:
@@ -20,7 +23,7 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 45
     env:
-      ZIP: rolling-sampler-clone-macos-${{ github.sha }}.zip
+      ZIP: rolling-sampler-clone-macos.zip
     steps:
       - uses: actions/checkout@v7
 
@@ -49,3 +52,35 @@ jobs:
           # It's a zip already.
           archive: false
           if-no-files-found: error
+          # The release is what's kept.
+          retention-days: 7
+
+  # Separate from the build, so that only this job can write to the repository.
+  release:
+    name: Publish the release
+    needs: macos
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: rolling-sampler-clone-macos.zip
+          # Keep the zip as it is.
+          skip-decompress: true
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: build-${{ github.run_number }}
+          MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          {
+            if [ -n "$MESSAGE" ]; then printf '%s\n\n' "$MESSAGE"; fi
+            echo "For macOS, Apple Silicon and Intel. See [how to install it](https://github.com/$GH_REPO#download-and-install-macos)."
+          } > notes.md
+          gh release create "$TAG" rolling-sampler-clone-macos.zip \
+            --target "$GITHUB_SHA" --title "Build $GITHUB_RUN_NUMBER" --notes-file notes.md --latest

@@ -30,19 +30,16 @@ On Windows and Linux, use Ctrl instead of ⌘, Alt instead of Option, and Ctrl+B
 
 ## Download and install (macOS)
 
-Every push to `master` is built for Apple Silicon and Intel Macs.
-
-1. Sign in to GitHub and open the latest successful run on the [Actions page](https://github.com/danmarkowal/rolling-sampler-clone/actions/workflows/build.yml?query=branch%3Amaster+is%3Asuccess).
-2. Under *Artifacts*, download `rolling-sampler-clone-macos-….zip`. Builds are deleted after 90 days.
-3. Double-click the zip to unpack it, if your browser hasn't already. You get `rolling-sampler-clone.vst3`.
-4. Quit your DAW. In Finder, choose *Go → Go to Folder…*, enter `/Library/Audio/Plug-Ins/VST3`, and move `rolling-sampler-clone.vst3` there, replacing any older copy.
-5. The plugin isn't notarised by Apple, so macOS blocks a downloaded copy. Allow it by running this in Terminal:
+1. Download [rolling-sampler-clone-macos.zip](https://github.com/danmarkowal/rolling-sampler-clone/releases/latest/download/rolling-sampler-clone-macos.zip), the latest build for Apple Silicon and Intel Macs. Earlier builds are on the [Releases page](https://github.com/danmarkowal/rolling-sampler-clone/releases).
+2. Double-click the zip to unpack it, if your browser hasn't already. You get `rolling-sampler-clone.vst3`.
+3. Quit your DAW. In Finder, choose *Go → Go to Folder…*, enter `/Library/Audio/Plug-Ins/VST3`, and move `rolling-sampler-clone.vst3` there, replacing any older copy.
+4. The plugin isn't notarised by Apple, so macOS blocks a downloaded copy. Allow it by running this in Terminal:
 
    ```sh
    sudo xattr -dr com.apple.quarantine /Library/Audio/Plug-Ins/VST3/rolling-sampler-clone.vst3
    ```
 
-6. Open your DAW and rescan plugins. In Ableton Live, open *Settings → Plug-Ins*, turn on *Use VST3 Plug-In System Folders*, and click *Rescan*.
+5. Open your DAW and rescan plugins. In Ableton Live, open *Settings → Plug-Ins*, turn on *Use VST3 Plug-In System Folders*, and click *Rescan*.
 
 ## Building
 
@@ -73,6 +70,10 @@ rm -rf /Library/Audio/Plug-Ins/VST3/rolling-sampler-clone.vst3
 cp -R target/bundled/rolling-sampler-clone.vst3 /Library/Audio/Plug-Ins/VST3/
 ```
 
+If macOS says "Permission denied", put `sudo` in front of both commands.
+
 Then rescan plugins in your DAW. In Ableton Live, open *Settings → Plug-Ins*, turn on *Use VST3 Plug-In System Folders*, and click *Rescan*.
+
+Every change to the plugin on `master` is built by GitHub Actions and published as a new release.
 
 The plugin has been developed and tested on macOS with Ableton Live 12. It should build on Windows and Linux, but dragging and copying clips aren't implemented there yet.
