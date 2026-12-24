@@ -28,6 +28,22 @@ A VST3 plugin that's always recording. Put it on a track and play. When somethin
 
 On Windows and Linux, use Ctrl instead of ⌘, Alt instead of Option, and Ctrl+Backspace to clear the buffer.
 
+## Download and install (macOS)
+
+Every push to `master` is built for Apple Silicon and Intel Macs.
+
+1. Sign in to GitHub and open the latest successful run on the [Actions page](https://github.com/danmarkowal/rolling-sampler-clone/actions/workflows/build.yml?query=branch%3Amaster+is%3Asuccess).
+2. Under *Artifacts*, download `rolling-sampler-clone-macos-….zip`. Builds are deleted after 90 days.
+3. Double-click the zip to unpack it, if your browser hasn't already. You get `rolling-sampler-clone.vst3`.
+4. Quit your DAW. In Finder, choose *Go → Go to Folder…*, enter `/Library/Audio/Plug-Ins/VST3`, and move `rolling-sampler-clone.vst3` there, replacing any older copy.
+5. The plugin isn't notarised by Apple, so macOS blocks a downloaded copy. Allow it by running this in Terminal:
+
+   ```sh
+   sudo xattr -dr com.apple.quarantine /Library/Audio/Plug-Ins/VST3/rolling-sampler-clone.vst3
+   ```
+
+6. Open your DAW and rescan plugins. In Ableton Live, open *Settings → Plug-Ins*, turn on *Use VST3 Plug-In System Folders*, and click *Rescan*.
+
 ## Building
 
 You need [Rust](https://rustup.rs) 1.88 or newer.
@@ -40,20 +56,21 @@ cargo xtask bundle rolling-sampler-clone --release
 
 The plugin ends up in `target/bundled/rolling-sampler-clone.vst3`. To try the interface without a DAW, `cargo run --release` starts a standalone version.
 
-## Installing
+## Installing your own build
 
 Copy the bundle into your VST3 folder:
 
 | OS | Folder |
 | --- | --- |
-| macOS | `~/Library/Audio/Plug-Ins/VST3` |
+| macOS | `/Library/Audio/Plug-Ins/VST3` |
 | Windows | `C:\Program Files\Common Files\VST3` |
 | Linux | `~/.vst3` |
 
 On macOS:
 
 ```sh
-cp -R target/bundled/rolling-sampler-clone.vst3 ~/Library/Audio/Plug-Ins/VST3/
+rm -rf /Library/Audio/Plug-Ins/VST3/rolling-sampler-clone.vst3
+cp -R target/bundled/rolling-sampler-clone.vst3 /Library/Audio/Plug-Ins/VST3/
 ```
 
 Then rescan plugins in your DAW. In Ableton Live, open *Settings → Plug-Ins*, turn on *Use VST3 Plug-In System Folders*, and click *Rescan*.

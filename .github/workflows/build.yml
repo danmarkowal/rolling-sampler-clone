@@ -1,0 +1,51 @@
+name: Build
+
+on:
+  push:
+    branches: [master]
+  # Adds a "Run workflow" button to the Actions tab.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Only the newest push matters.
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    name: macOS (Apple Silicon and Intel)
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      ZIP: rolling-sampler-clone-macos-${{ github.sha }}.zip
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --target aarch64-apple-darwin,x86_64-apple-darwin
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build the plugin
+        run: cargo xtask bundle-universal rolling-sampler-clone --release --locked
+
+      - name: Check the bundle
+        run: |
+          lipo target/bundled/rolling-sampler-clone.vst3/Contents/MacOS/rolling-sampler-clone -verify_arch arm64 x86_64
+          codesign --verify --strict target/bundled/rolling-sampler-clone.vst3
+
+      # ditto keeps the file permissions, which the artifact's own zip would drop.
+      - name: Zip the bundle
+        run: ditto -c -k --norsrc --noextattr --keepParent target/bundled/rolling-sampler-clone.vst3 "$ZIP"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.ZIP }}
+          # It's a zip already.
+          archive: false
+          if-no-files-found: error
